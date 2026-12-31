@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, Optional
 
 
 def _norm_ext(ext: str) -> str:
@@ -29,9 +30,10 @@ class ConversionResult:
     error: str = ""
     bytes_in: int = 0
     bytes_out: int = 0
+    review: Optional[dict[str, Any]] = None
 
     def as_dict(self) -> dict:
-        return {
+        out: dict[str, Any] = {
             "source": self.source,
             "target": self.target,
             "backend": self.backend,
@@ -42,6 +44,9 @@ class ConversionResult:
             "bytes_out": self.bytes_out,
             "t": time.time(),
         }
+        if self.review is not None:
+            out["review"] = self.review
+        return out
 
 
 OFFICE_DOC_IN = {"doc", "docx", "odt", "rtf", "mht", "html", "htm", "txt", "wpd"}

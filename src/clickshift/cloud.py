@@ -228,8 +228,157 @@ def save_token(t: str) -> Path:
 
 
 # --------------------------------------------------------------------------- #
-#  transport (urllib - no extra dependency inside the frozen EXE)
+#  transport (urllib + Egypt-resilient DoH multi-IP TLS-SNI fallback)
 # --------------------------------------------------------------------------- #
+
+_BLACKHOLED_EDGE_IPS: frozenset[str] = frozenset({
+    "188.114.96.6",
+    "188.114.97.6",
+})
+_DOH_ENDPOINTS: tuple[tuple[str, str], ...] = (
+    ("https://8.8.8.8/resolve?name={host}&type=A", "application/json"),
+    ("https://dns.google/resolve?name={host}&type=A", "application/json"),
+    ("https://9.9.9.9:5053/dns-query?name={host}&type=A", "application/dns-json"),
+)
+_DOH_IP_CACHE: dict[str, tuple[float, list[str]]] = {}
+_DOH_PREFER_HOSTS: dict[str, float] = {}
+_DOH_CACHE_LOCK = threading.Lock()
+_DOH_CACHE_TTL_S = 1800.0  # 30 minutes
+
+
+def _resolve_doh_ips(host: str, timeout: float = 3.0) -> list[str]:
+    """Resolve public IPv4 addresses via Google/Quad9 DoH, prioritizing non-blocked edge IPs."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or _is_disallowed_host(h):
+        return []
+    now = time.monotonic()
+    with _DOH_CACHE_LOCK:
+        cached = _DOH_IP_CACHE.get(h)
+        if cached is not None and (now - cached[0]) < _DOH_CACHE_TTL_S:
+            return list(cached[1])
+
+    preferred: list[str] = []
+    deprioritized: list[str] = []
+    seen: set[str] = set()
+    q_host = urllib.parse.quote(h, safe="")
+    for tmpl, accept in _DOH_ENDPOINTS:
+        doh_url = tmpl.format(host=q_host)
+        try:
+            req = urllib.request.Request(
+                doh_url,
+                headers={"Accept": accept, "User-Agent": "ClickShift/CloudSync"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(32_768)
+            doc = json.loads(raw.decode("utf-8"))
+            for ans in doc.get("Answer") or ():
+                if int(ans.get("type", 0)) != 1:
+                    continue
+                ip_s = str(ans.get("data") or "").strip()
+                if not ip_s or ip_s in seen or _is_disallowed_host(ip_s):
+                    continue
+                try:
+                    if ipaddress.ip_address(ip_s).version != 4:
+                        continue
+                except ValueError:
+                    continue
+                seen.add(ip_s)
+                if ip_s in _BLACKHOLED_EDGE_IPS:
+                    deprioritized.append(ip_s)
+                else:
+                    preferred.append(ip_s)
+            if preferred:
+                break
+        except Exception:
+            continue
+
+    ips = preferred + deprioritized
+    if ips:
+        with _DOH_CACHE_LOCK:
+            _DOH_IP_CACHE[h] = (now, list(ips))
+    return ips
+
+
+def _decode_json_response(raw: bytes, content_encoding: str, url: str) -> Optional[dict[str, Any]]:
+    if len(raw) > MAX_RESPONSE_BYTES:
+        log.warning("response from %s exceeds size cap - discarded", url[:100])
+        return None
+    if str(content_encoding or "").lower() == "gzip":
+        import gzip
+
+        raw = gzip.decompress(raw)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            log.warning("decompressed response from %s exceeds size cap - discarded", url[:100])
+            return None
+    text = raw.decode("utf-8")
+    return json.loads(text) if text.strip() else {}
+
+
+def _request_via_doh_fallback(
+    url: str,
+    method: str,
+    data: Optional[bytes],
+    req_headers: dict[str, str],
+    timeout: float,
+) -> Optional[dict[str, Any]]:
+    """Dial DoH-resolved public IPv4 addresses directly while enforcing strict TLS SNI + cert verification."""
+    import http.client
+    import socket
+    import ssl
+
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").strip()
+    port = parsed.port or 443
+    path_q = parsed.path or "/"
+    if parsed.query:
+        path_q = f"{path_q}?{parsed.query}"
+    ips = _resolve_doh_ips(host, timeout=min(3.5, max(1.5, float(timeout) * 0.4)))
+    if not ips:
+        return None
+
+    ssl_ctx = ssl.create_default_context()
+    per_ip_timeout = min(4.5, max(2.0, float(timeout) * 0.5))
+    send_headers = dict(req_headers)
+    send_headers["Host"] = parsed.netloc
+
+    for ip_s in ips[:4]:
+        conn: Optional[http.client.HTTPSConnection] = None
+        try:
+            class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+                def connect(self) -> None:
+                    raw_sock = socket.create_connection((ip_s, port), self.timeout)
+                    self.sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=host)
+
+            conn = _PinnedHTTPSConnection(host, port=port, timeout=per_ip_timeout, context=ssl_ctx)
+            conn.request(method, path_q, body=data, headers=send_headers)
+            resp = conn.getresponse()
+            if resp.status < 200 or resp.status >= 300:
+                log.debug("DoH fallback HTTP %s from %s (%s)", resp.status, host, ip_s)
+                return None
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            out = _decode_json_response(raw, resp.getheader("Content-Encoding", "") or "", url)
+            if out is not None:
+                # Promote working IP to front of cache & remember DoH preference for brisk subsequent syncs
+                with _DOH_CACHE_LOCK:
+                    now_ok = time.monotonic()
+                    _DOH_IP_CACHE[host.lower()] = (
+                        now_ok,
+                        [ip_s] + [x for x in ips if x != ip_s],
+                    )
+                    _DOH_PREFER_HOSTS[host.lower()] = now_ok
+            return out
+        except Exception as exc:
+            log.debug("DoH fallback attempt %s (%s) failed: %s", host, ip_s, exc)
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None
+
 
 def _request(url: str, method: str = "GET", body: Optional[dict[str, Any]] = None,
              headers: Optional[dict[str, str]] = None, timeout: int = 15) -> Optional[dict[str, Any]]:
@@ -237,32 +386,46 @@ def _request(url: str, method: str = "GET", body: Optional[dict[str, Any]] = Non
         log.warning("blocked non-https request to %r", url[:100])
         return None
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("User-Agent", "ClickShift/CloudSync")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Accept-Encoding", "gzip")
+    req_headers: dict[str, str] = {
+        "User-Agent": "ClickShift/CloudSync",
+        "Content-Type": "application/json",
+        "Accept-Encoding": "gzip",
+    }
     for k, v in (headers or {}).items():
+        req_headers[k] = v
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in req_headers.items():
         req.add_header(k, v)
+    parsed_host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    # If this host already needed DoH fallback recently (e.g. Egypt ISP Cloudflare IP block), dial cached DoH IP directly
+    if os.environ.get("CLICKSHIFT_DISABLE_DOH_FALLBACK") != "1":
+        with _DOH_CACHE_LOCK:
+            pref_ts = _DOH_PREFER_HOSTS.get(parsed_host, 0.0)
+        if pref_ts > 0.0 and (time.monotonic() - pref_ts) < _DOH_CACHE_TTL_S:
+            fb_fast = _request_via_doh_fallback(url, method, data, req_headers, timeout=timeout)
+            if fb_fast is not None:
+                return fb_fast
+    # Use a brisk primary timeout on Cloudflare workers so ISP-blocked anycast IPs fail over quickly to DoH
+    primary_timeout = min(timeout, 4) if parsed_host.endswith(".workers.dev") else timeout
     try:
         # default SSL context => TLS with full certificate verification.
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=primary_timeout) as resp:
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                log.warning("response from %s exceeds size cap - discarded", url[:100])
-                return None
             resp_headers = getattr(resp, "headers", None)
-            if resp_headers and str(resp_headers.get("Content-Encoding", "")).lower() == "gzip":
-                import gzip
-
-                raw = gzip.decompress(raw)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    log.warning("decompressed response from %s exceeds size cap - discarded", url[:100])
-                    return None
-            text = raw.decode("utf-8")
-            return json.loads(text) if text.strip() else {}
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
-            json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-        log.debug("cloud request failed (%s %s): %s", method, url[:100], exc)
+            enc = resp_headers.get("Content-Encoding", "") if resp_headers else ""
+            return _decode_json_response(raw, enc, url)
+    except urllib.error.HTTPError as exc:
+        log.debug("cloud HTTP error (%s %s): %s", method, url[:100], exc)
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        log.debug("cloud primary request failed (%s %s): %s — trying DoH multi-IP fallback", method, url[:100], exc)
+        if os.environ.get("CLICKSHIFT_DISABLE_DOH_FALLBACK") != "1":
+            fb = _request_via_doh_fallback(url, method, data, req_headers, timeout=timeout)
+            if fb is not None:
+                return fb
+        return None
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        log.debug("cloud response decode failed (%s %s): %s", method, url[:100], exc)
         return None
 
 

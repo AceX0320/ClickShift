@@ -7,20 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v1.0.32)"
+        description: "Release tag to publish (e.g. v1.0.33)"
         required: true
-        default: "v1.0.32"
+        default: "v1.0.33"
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  # Single shared pipeline group so any newer release tag or manual dispatch
+  # automatically cancels older pending "Waiting for review" runs instead of
+  # letting them stall for 30 days and trigger delayed deployment-rejected alerts.
+  group: clickshift-release-pipeline
   cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -35,6 +39,7 @@ jobs:
   build-exe:
     needs: test
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -84,6 +89,7 @@ jobs:
   publish-release:
     needs: build-exe
     runs-on: windows-latest
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write

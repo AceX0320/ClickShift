@@ -1,6 +1,14 @@
-// ClickShiftStub.cpp — Launcher for ClickShift from Windows Start Menu / Search.
-// When Windows activates the packaged "ClickShift" entry, this finds the active
-// ClickShift executable and starts it cleanly.
+// ClickShiftStub.cpp — Ultra-lightweight native launcher for ClickShift.
+//
+// Modes:
+//   (no args / Start Menu) : Immediately launch the active ClickShift.exe.
+//   --startup              : Windows logon entry (HKCU\...\Run\ClickShift).
+//                            Spawns a detached IDLE-priority --startup-wait
+//                            helper and exits in <5 ms with <150 KB Disk I/O
+//                            so Task Manager reports "Low" Startup Impact.
+//   --startup-wait         : Waits 25 s at 0% CPU / 0 I/O for Windows logon
+//                            to settle, then starts `ClickShift.exe run --startup`
+//                            at BELOW_NORMAL_PRIORITY_CLASS (unless already running).
 
 #ifndef UNICODE
 #define UNICODE
@@ -12,158 +20,423 @@
 
 #include <windows.h>
 #include <shlwapi.h>
-#include <string>
-#include <vector>
-#include <cwctype>
+#include <wchar.h>
+#include <wctype.h>
 
-static std::wstring ToLower(const std::wstring& s) {
-    std::wstring out = s;
-    for (wchar_t& c : out) c = (wchar_t)towlower(c);
-    return out;
+namespace {
+
+// Minimal RAII wide-string buffer backed by the Win32 process heap so we do not
+// link libstdc++ into ClickShiftStub.exe (keeps the binary ~80 KB on disk).
+struct WStr {
+    wchar_t* data = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+
+    WStr() = default;
+    ~WStr() { clear_free(); }
+
+    WStr(const WStr&) = delete;
+    WStr& operator=(const WStr&) = delete;
+
+    WStr(WStr&& other) noexcept : data(other.data), len(other.len), cap(other.cap) {
+        other.data = nullptr;
+        other.len = 0;
+        other.cap = 0;
+    }
+
+    WStr& operator=(WStr&& other) noexcept {
+        if (this != &other) {
+            clear_free();
+            data = other.data;
+            len = other.len;
+            cap = other.cap;
+            other.data = nullptr;
+            other.len = 0;
+            other.cap = 0;
+        }
+        return *this;
+    }
+
+    void clear_free() {
+        if (data) {
+            HeapFree(GetProcessHeap(), 0, data);
+            data = nullptr;
+        }
+        len = 0;
+        cap = 0;
+    }
+
+    bool reserve(size_t need) {
+        if (need + 1 <= cap) return true;
+        size_t newCap = cap ? cap * 2 : 256;
+        while (newCap < need + 1) newCap *= 2;
+        HANDLE heap = GetProcessHeap();
+        wchar_t* p = data
+            ? static_cast<wchar_t*>(HeapReAlloc(heap, 0, data, newCap * sizeof(wchar_t)))
+            : static_cast<wchar_t*>(HeapAlloc(heap, 0, newCap * sizeof(wchar_t)));
+        if (!p) return false;
+        data = p;
+        cap = newCap;
+        data[len] = 0;
+        return true;
+    }
+
+    bool append_n(const wchar_t* s, size_t n) {
+        if (!s || n == 0) return true;
+        if (!reserve(len + n)) return false;
+        wmemcpy(data + len, s, n);
+        len += n;
+        data[len] = 0;
+        return true;
+    }
+
+    bool append(const wchar_t* s) {
+        return s ? append_n(s, wcslen(s)) : true;
+    }
+
+    bool push(wchar_t c) {
+        if (!reserve(len + 1)) return false;
+        data[len++] = c;
+        data[len] = 0;
+        return true;
+    }
+
+    bool empty() const { return len == 0; }
+    const wchar_t* c_str() const { return data ? data : L""; }
+};
+
+static bool EqualsIgnoreCase(const wchar_t* a, const wchar_t* b) {
+    return a && b && _wcsicmp(a, b) == 0;
 }
 
-static bool IsValidExeFile(const std::wstring& path) {
-    if (path.size() < 5) return false;
-    DWORD attrs = GetFileAttributesW(path.c_str());
+static bool StartsWithIgnoreCase(const wchar_t* s, const wchar_t* prefix) {
+    if (!s || !prefix) return false;
+    size_t n = wcslen(prefix);
+    return _wcsnicmp(s, prefix, n) == 0;
+}
+
+static bool EndsWithIgnoreCase(const wchar_t* s, const wchar_t* suffix) {
+    if (!s || !suffix) return false;
+    size_t sl = wcslen(s);
+    size_t fl = wcslen(suffix);
+    return sl >= fl && _wcsicmp(s + (sl - fl), suffix) == 0;
+}
+
+static bool ContainsIgnoreCase(const wchar_t* haystack, const wchar_t* needle) {
+    return haystack && needle && StrStrIW(haystack, needle) != nullptr;
+}
+
+static bool IsValidExeFile(const wchar_t* path) {
+    if (!path || wcslen(path) < 5) return false;
+    DWORD attrs = GetFileAttributesW(path);
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
-    if (ToLower(path.substr(path.size() - 4)) != L".exe") return false;
-    LPCWSTR fname = PathFindFileNameW(path.c_str());
+    if (!EndsWithIgnoreCase(path, L".exe")) return false;
+    LPCWSTR fname = PathFindFileNameW(path);
     if (fname) {
-        std::wstring lowName = ToLower(fname);
-        if (lowName == L"python.exe" || lowName == L"pythonw.exe" || lowName.rfind(L"python3", 0) == 0) {
+        if (EqualsIgnoreCase(fname, L"python.exe") ||
+            EqualsIgnoreCase(fname, L"pythonw.exe") ||
+            StartsWithIgnoreCase(fname, L"python3") ||
+            EqualsIgnoreCase(fname, L"clickshiftstub.exe")) {
             return false;
         }
     }
     return true;
 }
 
-static std::wstring FindLatestDownloadsExe() {
+static WStr ReadRegString(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
+    WStr out;
+    wchar_t buf[1024];
+    buf[0] = 0;
+    DWORD cb = sizeof(buf);
+    LONG rc = RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ, nullptr, buf, &cb);
+    if (rc == ERROR_SUCCESS && buf[0]) {
+        out.append(buf);
+        return out;
+    }
+    if (rc == ERROR_MORE_DATA && cb > sizeof(buf)) {
+        size_t chars = cb / sizeof(wchar_t) + 1;
+        if (out.reserve(chars)) {
+            if (RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ, nullptr, out.data, &cb) == ERROR_SUCCESS &&
+                out.data[0]) {
+                out.len = wcslen(out.data);
+                return out;
+            }
+            out.clear_free();
+        }
+    }
+    return out;
+}
+
+static WStr ExtractExeFromCommand(const wchar_t* raw) {
+    WStr out;
+    if (!raw) return out;
+    while (*raw == L' ' || *raw == L'\t') ++raw;
+    if (!*raw) return out;
+    if (*raw == L'"') {
+        const wchar_t* endQ = wcschr(raw + 1, L'"');
+        if (endQ && endQ > raw + 1) {
+            out.append_n(raw + 1, static_cast<size_t>(endQ - (raw + 1)));
+            if (IsValidExeFile(out.c_str())) return out;
+            out.clear_free();
+        }
+        return out;
+    }
+    const wchar_t* cur = raw;
+    while (const wchar_t* hit = StrStrIW(cur, L".exe")) {
+        const wchar_t* endExe = hit + 4;
+        if (*endExe == 0 || *endExe == L' ' || *endExe == L'\t') {
+            out.clear_free();
+            out.append_n(raw, static_cast<size_t>(endExe - raw));
+            if (IsValidExeFile(out.c_str())) return out;
+        }
+        cur = endExe;
+    }
+    if (IsValidExeFile(raw)) {
+        out.clear_free();
+        out.append(raw);
+    } else {
+        out.clear_free();
+    }
+    return out;
+}
+
+static WStr FindLatestDownloadsExe() {
+    WStr bestPath;
     wchar_t userProfile[MAX_PATH];
     userProfile[0] = 0;
-    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) == 0) return L"";
-    std::wstring dir = std::wstring(userProfile) + L"\\Downloads";
-    std::wstring pattern = dir + L"\\ClickShift*.exe";
+    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) == 0) return bestPath;
+
+    WStr dir;
+    dir.append(userProfile);
+    dir.append(L"\\Downloads");
+
+    WStr pattern;
+    pattern.append(dir.c_str());
+    pattern.append(L"\\ClickShift*.exe");
+
     WIN32_FIND_DATAW fd = {};
     HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return L"";
-    std::wstring bestPath;
+    if (hFind == INVALID_HANDLE_VALUE) return bestPath;
+
     ULARGE_INTEGER bestTime = {};
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        std::wstring candidate = dir + L"\\" + fd.cFileName;
-        if (!IsValidExeFile(candidate)) continue;
+        WStr candidate;
+        candidate.append(dir.c_str());
+        candidate.append(L"\\");
+        candidate.append(fd.cFileName);
+        if (!IsValidExeFile(candidate.c_str())) continue;
         ULARGE_INTEGER cur = {};
         cur.LowPart = fd.ftLastWriteTime.dwLowDateTime;
         cur.HighPart = fd.ftLastWriteTime.dwHighDateTime;
         if (bestPath.empty() || cur.QuadPart >= bestTime.QuadPart) {
             bestTime = cur;
-            bestPath = candidate;
+            bestPath = static_cast<WStr&&>(candidate);
         }
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
     return bestPath;
 }
 
-static std::wstring ReadRegString(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
-    wchar_t buf[1024];
-    buf[0] = 0;
-    DWORD cb = sizeof(buf);
-    LONG rc = RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ, nullptr, buf, &cb);
-    if (rc == ERROR_SUCCESS && buf[0]) {
-        return std::wstring(buf);
+static WStr QuoteWindowsArg(const wchar_t* arg) {
+    WStr out;
+    if (!arg || !*arg) {
+        out.append(L"\"\"");
+        return out;
     }
-    if (rc == ERROR_MORE_DATA && cb > sizeof(buf)) {
-        std::vector<wchar_t> large(cb / sizeof(wchar_t) + 1, 0);
-        if (RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ, nullptr, large.data(), &cb) == ERROR_SUCCESS && large[0]) {
-            return std::wstring(large.data());
+    bool needQuote = false;
+    size_t n = wcslen(arg);
+    for (size_t i = 0; i < n; ++i) {
+        wchar_t c = arg[i];
+        if (c == L' ' || c == L'\t' || c == L'\n' || c == L'\v' || c == L'"') {
+            needQuote = true;
+            break;
         }
     }
-    return L"";
-}
-
-static std::wstring ExtractExeFromCommand(const std::wstring& raw) {
-    size_t start = raw.find_first_not_of(L" \t");
-    if (start == std::wstring::npos) return L"";
-    std::wstring cmd = raw.substr(start);
-    if (cmd[0] == L'"') {
-        size_t endQ = cmd.find(L'"', 1);
-        if (endQ != std::wstring::npos) {
-            std::wstring exe = cmd.substr(1, endQ - 1);
-            if (IsValidExeFile(exe)) return exe;
-        }
-        return L"";
+    if (!needQuote && arg[n - 1] != L'\\') {
+        out.append(arg);
+        return out;
     }
-    std::wstring low = ToLower(cmd);
-    size_t pos = 0;
-    while ((pos = low.find(L".exe", pos)) != std::wstring::npos) {
-        size_t endExe = pos + 4;
-        if (endExe == cmd.size() || cmd[endExe] == L' ' || cmd[endExe] == L'\t') {
-            std::wstring exe = cmd.substr(0, endExe);
-            if (IsValidExeFile(exe)) return exe;
-        }
-        pos = endExe;
-    }
-    return IsValidExeFile(cmd) ? cmd : L"";
-}
-
-static std::wstring QuoteWindowsArg(const std::wstring& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos && arg.back() != L'\\') {
-        return arg;
-    }
-    std::wstring out = L"\"";
+    out.push(L'"');
     size_t backslashes = 0;
-    for (wchar_t ch : arg) {
+    for (size_t i = 0; i < n; ++i) {
+        wchar_t ch = arg[i];
         if (ch == L'\\') {
             backslashes++;
         } else if (ch == L'"') {
-            out.append(backslashes * 2 + 1, L'\\');
-            out.push_back(L'"');
+            for (size_t j = 0; j < backslashes * 2 + 1; ++j) out.push(L'\\');
+            out.push(L'"');
             backslashes = 0;
         } else {
-            out.append(backslashes, L'\\');
-            out.push_back(ch);
+            for (size_t j = 0; j < backslashes; ++j) out.push(L'\\');
+            out.push(ch);
             backslashes = 0;
         }
     }
-    out.append(backslashes * 2, L'\\');
-    out.push_back(L'"');
+    for (size_t j = 0; j < backslashes * 2; ++j) out.push(L'\\');
+    out.push(L'"');
     return out;
 }
 
-static std::wstring FindClickShiftExe() {
-    // 1. Bundled Store MSIX: ClickShift.exe next to ClickShiftStub.exe.
-    wchar_t selfDir[MAX_PATH];
-    selfDir[0] = 0;
-    if (GetModuleFileNameW(nullptr, selfDir, MAX_PATH) > 0) {
-        PathRemoveFileSpecW(selfDir);
-        std::wstring bundled = std::wstring(selfDir) + L"\\ClickShift.exe";
-        if (IsValidExeFile(bundled)) return bundled;
+static WStr GetSelfPath() {
+    WStr out;
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) {
+        out.append_n(buf, n);
     }
-    // 2. Active EXE registered in HKCU\Software\ClickShift\ExePath.
-    std::wstring regExe = ReadRegString(HKEY_CURRENT_USER, L"Software\\ClickShift", L"ExePath");
-    if (!regExe.empty() && IsValidExeFile(regExe)) return regExe;
+    return out;
+}
 
-    // 3. Startup Run key entry.
-    std::wstring runCmd = ReadRegString(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"ClickShift");
+static WStr FindClickShiftExe() {
+    WStr selfPath = GetSelfPath();
+    WStr siblingExe;
+    if (!selfPath.empty()) {
+        WStr selfDir;
+        selfDir.append(selfPath.c_str());
+        PathRemoveFileSpecW(selfDir.data);
+        selfDir.len = wcslen(selfDir.data);
+        siblingExe.append(selfDir.c_str());
+        siblingExe.append(L"\\ClickShift.exe");
+
+        // 1. Packaged Store MSIX inside WindowsApps always runs its bundled ClickShift.exe.
+        if (ContainsIgnoreCase(selfDir.c_str(), L"\\WindowsApps\\") &&
+            IsValidExeFile(siblingExe.c_str())) {
+            return siblingExe;
+        }
+    }
+
+    // 2. Active EXE registered in HKCU\Software\ClickShift\ExePath (most up-to-date portable EXE).
+    WStr regExe = ReadRegString(HKEY_CURRENT_USER, L"Software\\ClickShift", L"ExePath");
+    if (!regExe.empty() && IsValidExeFile(regExe.c_str())) return regExe;
+
+    // 3. Sibling ClickShift.exe next to ClickShiftStub.exe (e.g. %LOCALAPPDATA%\ClickShift\ClickShift.exe).
+    if (!siblingExe.empty() && IsValidExeFile(siblingExe.c_str())) return siblingExe;
+
+    // 4. Startup Run key entry (IsValidExeFile rejects ClickShiftStub.exe to prevent self-recursion).
+    WStr runCmd = ReadRegString(HKEY_CURRENT_USER,
+                                L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                L"ClickShift");
     if (!runCmd.empty()) {
-        std::wstring exe = ExtractExeFromCommand(runCmd);
+        WStr exe = ExtractExeFromCommand(runCmd.c_str());
         if (!exe.empty()) return exe;
     }
-    // 4. Default install path in %LOCALAPPDATA%\ClickShift.
+
+    // 5. Default install path in %LOCALAPPDATA%\ClickShift.
     wchar_t localApp[MAX_PATH];
     localApp[0] = 0;
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) > 0) {
-        std::wstring fallback = std::wstring(localApp) + L"\\ClickShift\\ClickShift.exe";
-        if (IsValidExeFile(fallback)) return fallback;
+        WStr fallback;
+        fallback.append(localApp);
+        fallback.append(L"\\ClickShift\\ClickShift.exe");
+        if (IsValidExeFile(fallback.c_str())) return fallback;
     }
-    // 5. Latest ClickShift*.exe in %USERPROFILE%\Downloads.
-    std::wstring dlExe = FindLatestDownloadsExe();
-    if (!dlExe.empty()) return dlExe;
-    return L"";
+
+    // 6. Latest ClickShift*.exe in %USERPROFILE%\Downloads.
+    return FindLatestDownloadsExe();
 }
 
+static bool IsMutexPresent(const wchar_t* name) {
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, name);
+    if (h) {
+        CloseHandle(h);
+        return true;
+    }
+    return false;
+}
+
+static bool LaunchProcess(const wchar_t* exe, const wchar_t* args, DWORD flags, bool hideWindow) {
+    WStr cmdLine = QuoteWindowsArg(exe);
+    if (args && args[0]) {
+        cmdLine.push(L' ');
+        cmdLine.append(args);
+    }
+    if (!cmdLine.data) return false;
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    if (hideWindow) {
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+    }
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe, cmdLine.data, nullptr, nullptr, FALSE,
+                        flags, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+static WStr TrimWhitespace(const wchar_t* s) {
+    WStr out;
+    if (!s) return out;
+    while (*s == L' ' || *s == L'\t' || *s == L'\r' || *s == L'\n') ++s;
+    size_t n = wcslen(s);
+    while (n > 0 && (s[n - 1] == L' ' || s[n - 1] == L'\t' || s[n - 1] == L'\r' || s[n - 1] == L'\n')) {
+        --n;
+    }
+    out.append_n(s, n);
+    return out;
+}
+
+}  // namespace
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
-    std::wstring exe = FindClickShiftExe();
+    WStr arg = TrimWhitespace(lpCmdLine);
+
+    // Mode 1: Fast Windows logon hook -> spawn detached delayed helper and exit immediately.
+    // Keeps Task Manager Startup Impact at "Low" (<5 ms CPU, <150 KB Disk I/O).
+    if (EqualsIgnoreCase(arg.c_str(), L"--startup")) {
+        if (IsMutexPresent(L"Local\\ClickShiftDaemonActive") ||
+            IsMutexPresent(L"Local\\ClickShiftStartupWait")) {
+            return 0;
+        }
+        WStr self = GetSelfPath();
+        if (self.empty()) return 0;
+        LaunchProcess(
+            self.c_str(),
+            L"--startup-wait",
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | IDLE_PRIORITY_CLASS,
+            true);
+        return 0;
+    }
+
+    // Mode 2: Detached silent delay helper -> waits for Windows logon to settle at 0% CPU/I/O,
+    // then launches the main ClickShift daemon at BELOW_NORMAL_PRIORITY_CLASS.
+    if (EqualsIgnoreCase(arg.c_str(), L"--startup-wait")) {
+        HANDLE hWait = CreateMutexW(nullptr, FALSE, L"Local\\ClickShiftStartupWait");
+        if (hWait && GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(hWait);
+            return 0;
+        }
+        SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+
+        // Wait 25 seconds in 1-second slices; exit early if user already started ClickShift.
+        for (int i = 0; i < 25; ++i) {
+            if (IsMutexPresent(L"Local\\ClickShiftDaemonActive")) {
+                if (hWait) CloseHandle(hWait);
+                return 0;
+            }
+            Sleep(1000);
+        }
+        if (!IsMutexPresent(L"Local\\ClickShiftDaemonActive")) {
+            WStr exe = FindClickShiftExe();
+            if (!exe.empty()) {
+                LaunchProcess(
+                    exe.c_str(),
+                    L"run --startup",
+                    CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS,
+                    false);
+            }
+        }
+        if (hWait) CloseHandle(hWait);
+        return 0;
+    }
+
+    // Mode 3: Interactive launch (Start Menu / Windows Search / explicit CLI forwarding).
+    WStr exe = FindClickShiftExe();
     if (exe.empty()) {
         MessageBoxW(nullptr,
                     L"ClickShift executable could not be found. Run ClickShift Setup again.",
@@ -171,22 +444,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         return 1;
     }
 
-    std::wstring cmdLine = QuoteWindowsArg(exe);
-    if (lpCmdLine && lpCmdLine[0]) {
-        cmdLine += L" ";
-        cmdLine += lpCmdLine;
-    }
-
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi = {};
-    std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
-    mutableCmd.push_back(0);
-
-    if (CreateProcessW(exe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
-                       CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    if (LaunchProcess(exe.c_str(), arg.empty() ? nullptr : arg.c_str(),
+                      CREATE_NEW_PROCESS_GROUP, false)) {
         return 0;
     }
 

@@ -12,6 +12,8 @@ const MAX_BODY_BYTES = 262_144; // 256 KiB cap on client PUT
 const MAX_ARMS = 512;
 const MAX_MEDIAN_PAIRS = 2048;
 const MAX_SAMPLES_PER_ARM = 1_000_000;
+const MAX_CLIENT_EFFECTIVE_WEIGHT = 25; // Byzantine cap: no single client can dominate fleet priors
+const RIDGE_PRIOR = 8.0;
 const MAX_LATENCY_MS = 86_400_000; // 24 h
 const MAX_CONTRIBUTORS = 400;
 const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 min
@@ -159,10 +161,15 @@ export function mergeStates(states, prevClock = 0) {
       }
       acc.n = Math.min(MAX_SAMPLES_PER_ARM, acc.n + Math.trunc(n));
       if (n > 0 && Array.isArray(armData.A) && Array.isArray(armData.b)) {
+        // Byzantine-robust clipping: cap any single client's effective excess weight at MAX_CLIENT_EFFECTIVE_WEIGHT
+        const scale = n > MAX_CLIENT_EFFECTIVE_WEIGHT ? MAX_CLIENT_EFFECTIVE_WEIGHT / n : 1.0;
         for (let i = 0; i < DIM; i++) {
-          acc.bSum[i] += Number(armData.b[i]);
+          acc.bSum[i] += Number(armData.b[i]) * scale;
           for (let j = 0; j < DIM; j++) {
-            acc.ASum[i][j] += Number(armData.A[i][j]);
+            const rawA = Number(armData.A[i][j]);
+            const baseI = i === j ? RIDGE_PRIOR : 0.0;
+            const clippedA = baseI + (rawA - baseI) * scale;
+            acc.ASum[i][j] += clippedA;
           }
         }
         acc.nA++;

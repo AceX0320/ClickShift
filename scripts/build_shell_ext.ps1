@@ -25,8 +25,22 @@ if ($gpp) {
     Write-Host "Compiling ClickShiftShell.dll and ClickShiftStub.exe with $($gpp.Source)..."
     & $gpp.Source -shared -O2 -std=c++17 "$srcExt\ClickShiftShell.cpp" "$srcExt\ClickShiftShell.def" -o "$assets\ClickShiftShell.dll" -lole32 -luuid -lshlwapi -lshell32 -ladvapi32 -static
     if ($LASTEXITCODE -ne 0) { throw "Failed compiling ClickShiftShell.dll" }
-    & $gpp.Source -O2 -std=c++17 -municode -mwindows "$srcExt\ClickShiftStub.cpp" -o "$assets\ClickShiftStub.exe" -lshlwapi -ladvapi32 -static
+
+    # Compile ClickShiftStub.rc (app icon + VS_VERSION_INFO for Task Manager > Startup apps)
+    $stubRes = Join-Path $env:TEMP "ClickShiftStub.res"
+    $stubResArgs = @()
+    $windres = Get-Command "windres.exe" -ErrorAction SilentlyContinue
+    if ($windres -and (Test-Path "$srcExt\ClickShiftStub.rc") -and (Test-Path "$assets\clickshift.ico")) {
+        & $windres.Source -I "$srcExt" "$srcExt\ClickShiftStub.rc" -O coff -o $stubRes
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $stubRes)) {
+            $stubResArgs = @($stubRes)
+        }
+    }
+
+    # Lean native startup stub (~80 KB, no libstdc++) so Task Manager reports Low Startup Impact
+    & $gpp.Source -Os -s -std=c++17 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -municode -mwindows "$srcExt\ClickShiftStub.cpp" @stubResArgs -o "$assets\ClickShiftStub.exe" "-Wl,--gc-sections" -lshlwapi -ladvapi32 -static-libgcc
     if ($LASTEXITCODE -ne 0) { throw "Failed compiling ClickShiftStub.exe" }
+    if (Test-Path $stubRes) { Remove-Item $stubRes -Force -ErrorAction SilentlyContinue }
 } elseif ($env:GITHUB_ACTIONS -eq "true") {
     throw "g++.exe not found in CI environment; refusing to ship prebuilt native binaries."
 }

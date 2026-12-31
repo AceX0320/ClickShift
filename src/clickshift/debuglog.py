@@ -186,6 +186,18 @@ def render_report(session: dict) -> str:
                     for line in tb.rstrip().splitlines():
                         L.append(f"        | {line}")
     L.append("")
+    rev = session.get("review")
+    heal_log = session.get("heal_events") or []
+    if rev or heal_log:
+        L.append("[QUALITY REVIEW & SELF-HEALING]")
+        if heal_log:
+            for ev in heal_log:
+                L.append(f"  * {ev}")
+        if isinstance(rev, dict):
+            L.append(f"  Final review   : {'APPROVED' if rev.get('approved') else 'REJECTED'} (score={rev.get('score', 0.0):.3f})")
+            for d in rev.get("defects") or []:
+                L.append(f"    - [{d.get('severity', '?').upper()}] {d.get('code', '?')}: {d.get('detail', '')}")
+        L.append("")
     total_ms = session.get("total_ms", 0.0)
     ok = session.get("ok", False)
     L.append("[RESULT]")

@@ -392,3 +392,49 @@ def test_download_client_id_protection_blocks_unregistered_data(tmp_path, monkey
     assert sent_requests == []
 
 
+def test_doh_ip_resolution_deprioritizes_blocked_edges_and_blocks_ssrf(monkeypatch):
+    """Egypt DoH resolver must deprioritize 188.114.96.6/97.6, filter private IPs, and trigger on timeout."""
+    cloud._DOH_IP_CACHE.clear()
+
+    class _FakeDoHResp:
+        def read(self, _n=-1):
+            return json.dumps({
+                "Answer": [
+                    {"type": 1, "data": "188.114.96.6"},
+                    {"type": 1, "data": "127.0.0.1"},
+                    {"type": 1, "data": "10.0.0.1"},
+                    {"type": 1, "data": "104.21.45.12"},
+                    {"type": 1, "data": "172.67.180.9"},
+                    {"type": 1, "data": "188.114.97.6"},
+                ]
+            }).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(cloud.urllib.request, "urlopen", lambda req, timeout=5: _FakeDoHResp())
+    ips = cloud._resolve_doh_ips("clickshift-cloud.clickshift.workers.dev")
+    assert "127.0.0.1" not in ips and "10.0.0.1" not in ips
+    assert ips[:2] == ["104.21.45.12", "172.67.180.9"]
+    assert set(ips[2:]) == {"188.114.96.6", "188.114.97.6"}
+
+    # Primary timeout triggers _request_via_doh_fallback automatically
+    fallback_called = []
+
+    def _raise_timeout(*_a, **_k):
+        raise TimeoutError("timed out")
+
+    def _fake_fb(url, method, data, req_headers, timeout):
+        fallback_called.append((method, url))
+        return {"ok": True, "via": "doh"}
+
+    monkeypatch.setattr(cloud.urllib.request, "urlopen", _raise_timeout)
+    monkeypatch.setattr(cloud, "_request_via_doh_fallback", _fake_fb)
+    res = cloud._request("https://clickshift-cloud.clickshift.workers.dev/health")
+    assert res == {"ok": True, "via": "doh"}
+    assert fallback_called == [("GET", "https://clickshift-cloud.clickshift.workers.dev/health")]
+
+

@@ -648,10 +648,12 @@ def test_audit_regressions_ipc_zero_step_heartbeats_oserror_single_try_csv_pdf_a
         raise OSError("simulated corrupt stream")
 
     def _fallback_ok_route(_s, d):
-        Path(d).write_bytes(b"ok")
+        from PIL import Image
+        Image.new("RGB", (16, 16), (40, 120, 200)).save(d, format="JPEG", quality=95)
 
+    from PIL import Image as _PILImage
     src_dummy = tmp_path / "corrupt.png"
-    src_dummy.write_bytes(b"bad")
+    _PILImage.new("RGB", (16, 16), (40, 120, 200)).save(src_dummy, format="PNG")
     monkeypatch.setattr(
         engine,
         "_routes_for",

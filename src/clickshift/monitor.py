@@ -344,8 +344,48 @@ def validate_watch_folder(path: Path) -> Path:
 
 
 _INITIAL_DATA_DIR = DATA_DIR
+_INITIAL_LOCALAPPDATA = os.environ.get("LOCALAPPDATA", "")
 _CONFIG_CACHE_LOCK = threading.Lock()
 _CONFIG_CACHE: Optional[tuple[str, int, int, dict]] = None
+
+_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+_NORMAL_PRIORITY_CLASS = 0x00000020
+_PRIORITY_LOWERED = False
+
+
+def _set_process_priority_below_normal() -> bool:
+    """Lower daemon priority during Windows logon so startup stays smooth and low-impact."""
+    global _PRIORITY_LOWERED
+    if not IS_WINDOWS:
+        return False
+    try:
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetPriorityClass.restype = ctypes.c_int
+        ok = bool(k32.SetPriorityClass(k32.GetCurrentProcess(), _BELOW_NORMAL_PRIORITY_CLASS))
+        if ok:
+            _PRIORITY_LOWERED = True
+        return ok
+    except Exception:
+        return False
+
+
+def _restore_process_priority_normal() -> None:
+    """Restore NORMAL priority on first active conversion so jobs run at full speed."""
+    global _PRIORITY_LOWERED
+    if not _PRIORITY_LOWERED or not IS_WINDOWS:
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetPriorityClass.restype = ctypes.c_int
+        k32.SetPriorityClass(k32.GetCurrentProcess(), _NORMAL_PRIORITY_CLASS)
+    except Exception:
+        pass
+    finally:
+        _PRIORITY_LOWERED = False
 
 
 def _active_data_dir() -> Path:
@@ -435,6 +475,68 @@ def _log(msg: str) -> None:
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 _STARTUP_ENABLED_BIN = b"\x02" + b"\x00" * 11
+_STARTUP_STUB_NAME = "ClickShiftStub.exe"
+
+
+def _startup_stub_dest() -> Path:
+    local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    return local_app / "ClickShift" / _STARTUP_STUB_NAME
+
+
+def _startup_stub_available() -> bool:
+    """Return True when the lightweight native ClickShiftStub.exe launcher can be deployed."""
+    if not IS_WINDOWS:
+        return False
+    if _is_pytest_running() and os.environ.get("LOCALAPPDATA", "") == _INITIAL_LOCALAPPDATA:
+        return False
+    try:
+        return (_assets_dir() / _STARTUP_STUB_NAME).is_file()
+    except Exception:
+        return False
+
+
+def _deploy_startup_stub() -> Optional[Path]:
+    """Copy the ~65 KB native ClickShiftStub.exe to %LOCALAPPDATA%\\ClickShift\\ for Low startup impact."""
+    if not _startup_stub_available():
+        return None
+    try:
+        import shutil
+        src = _assets_dir() / _STARTUP_STUB_NAME
+        dst = _startup_stub_dest()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not _files_identical(src, dst):
+            tmp = dst.with_suffix(".exe.stage")
+            shutil.copy2(src, tmp)
+            try:
+                os.replace(tmp, dst)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if not dst.is_file():
+                    return None
+        return dst if dst.is_file() else None
+    except Exception as exc:
+        _log(f"deploy startup stub failed: {exc}")
+        return None
+
+
+def _is_startup_stub_path(path_str: str) -> bool:
+    if not path_str:
+        return False
+    return path_str.replace("\\", "/").rsplit("/", 1)[-1].lower() == _STARTUP_STUB_NAME.lower()
+
+
+def _read_registered_exe_path() -> str:
+    if not IS_WINDOWS or winreg is None:
+        return ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\ClickShift") as k:
+            val, _ = winreg.QueryValueEx(k, "ExePath")
+        return str(val or "").strip()
+    except Exception:
+        return ""
 
 
 def _extract_exe_from_cmd(raw: str) -> str:
@@ -459,18 +561,30 @@ def _extract_exe_from_cmd(raw: str) -> str:
 
 
 def register_startup() -> bool:
-    """Add ClickShift to the current user's Run key and ensure StartupApproved is enabled."""
+    """Add ClickShift to the current user's Run key and ensure StartupApproved is enabled.
+
+    When running from a frozen EXE and the lightweight native ClickShiftStub.exe
+    (~65 KB) is bundled, register ``ClickShiftStub.exe --startup`` instead of the
+    PyInstaller onefile EXE directly so Windows Task Manager measures Low startup impact.
+    """
     if not _can_write_system_registry():
         return False
     try:
-        if not getattr(sys, "frozen", False) and winreg is _REAL_WINREG:
+        _save_exe_path_registry()
+        frozen_exe: Optional[Path] = None
+        if getattr(sys, "frozen", False):
+            frozen_exe = Path(sys.executable)
+        elif winreg is _REAL_WINREG:
             frozen_exe = _find_installed_clickshift_exe()
-            if frozen_exe is not None:
-                cmd = subprocess.list2cmdline([str(frozen_exe), "run"])
-            else:
-                cmd = subprocess.list2cmdline(launch_command(["run"]))
+
+        stub_path = _deploy_startup_stub() if frozen_exe is not None else None
+        if stub_path is not None:
+            cmd = subprocess.list2cmdline([str(stub_path), "--startup"])
+        elif frozen_exe is not None:
+            cmd = subprocess.list2cmdline([str(frozen_exe), "run", "--startup"])
         else:
-            cmd = subprocess.list2cmdline(launch_command(["run"]))
+            cmd = subprocess.list2cmdline(launch_command(["run", "--startup"]))
+
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
                                 winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, cmd)
@@ -489,7 +603,6 @@ def register_startup() -> bool:
                     pass
         except OSError:
             pass
-        _save_exe_path_registry()
         _log(f"startup registered: {cmd}")
         return True
     except Exception as exc:
@@ -527,17 +640,38 @@ def is_startup_registered() -> bool:
         if not isinstance(val, str) or not val.strip():
             return False
         target = _extract_exe_from_cmd(val)
+        using_stub = _is_startup_stub_path(target)
         if getattr(sys, "frozen", False):
             if not target:
                 return False
             try:
-                if os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(sys.executable)):
-                    return False
-                if not Path(target).exists():
-                    return False
+                if using_stub:
+                    if "--startup" not in val.lower() or not Path(target).is_file():
+                        return False
+                    if _startup_stub_available():
+                        src_stub = _assets_dir() / _STARTUP_STUB_NAME
+                        if not _files_identical(src_stub, Path(target)):
+                            return False
+                    reg_exe = _read_registered_exe_path()
+                    if not reg_exe:
+                        return False
+                    if os.path.normcase(os.path.abspath(reg_exe)) != os.path.normcase(os.path.abspath(sys.executable)):
+                        return False
+                    if not Path(reg_exe).exists():
+                        return False
+                else:
+                    if _startup_stub_available():
+                        # Upgrade legacy heavy onefile Run entries to the lightweight native stub.
+                        return False
+                    if os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(sys.executable)):
+                        return False
+                    if not Path(target).exists():
+                        return False
             except Exception:
                 return False
         elif winreg is _REAL_WINREG and _is_python_interpreter(target) and _find_installed_clickshift_exe() is not None:
+            return False
+        elif using_stub and not Path(target).is_file():
             return False
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY) as ak:
@@ -1421,11 +1555,12 @@ class WatchFolder(threading.Thread):
     POLL_SECONDS = 0.5
     STABLE_CHECKS = 2   # file size & mtime must be unchanged N polls before we convert
 
-    def __init__(self, folder: Path, cfg: dict, on_done=None) -> None:
+    def __init__(self, folder: Path, cfg: dict, on_done=None, initial_delay_s: float = 0.0) -> None:
         super().__init__(daemon=True, name="clickshift-watch")
         self.folder = folder
         self.cfg = cfg
         self.on_done = on_done
+        self._initial_delay_s = max(0.0, float(initial_delay_s))
         self.stop_event = threading.Event()
         # path -> (mtime_ns, size, stable_count, first_stable_monotonic)
         self._seen: dict[str, tuple[int, int, int, float]] = {}
@@ -1448,8 +1583,9 @@ class WatchFolder(threading.Thread):
     def run(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
         from .formats import SUPPORTED_INPUT_EXTS, newest_target_for
-        from .engine import get_engine
 
+        if self._initial_delay_s > 0.0 and self.stop_event.wait(self._initial_delay_s):
+            return
         self.folder.mkdir(parents=True, exist_ok=True)
         _log(f"watching {self.folder} (auto target: {self.cfg.get('auto_target')})")
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="clickshift-drop") as pool:
@@ -1509,7 +1645,7 @@ class WatchFolder(threading.Thread):
                             continue
                         with self._state_lock:
                             self._inflight.add(path_str)
-                        pool.submit(self._run_job, path_str, (mtime_ns, size), newest_target_for, get_engine)
+                        pool.submit(self._run_job, path_str, (mtime_ns, size), newest_target_for)
                     # forget vanished files
                     now_keys = set(now)
                     for gone in set(self._seen) - now_keys:
@@ -1523,15 +1659,16 @@ class WatchFolder(threading.Thread):
                     _log(f"watch loop error: {exc}")
                 self.stop_event.wait(self.POLL_SECONDS)
 
-    def _run_job(self, path_str: str, stamp: tuple[int, int], newest_fn, engine_getter) -> None:
+    def _run_job(self, path_str: str, stamp: tuple[int, int], newest_fn) -> None:
         try:
-            self._convert(Path(path_str), newest_fn, engine_getter)
+            self._convert(Path(path_str), newest_fn)
         finally:
             with self._state_lock:
                 self._inflight.discard(path_str)
                 self._done[path_str] = stamp
 
-    def _convert(self, src: Path, newest_fn, engine_getter) -> None:
+    def _convert(self, src: Path, newest_fn) -> None:
+        _restore_process_priority_normal()
         target = (self.cfg.get("auto_target") or "pdf").lower().lstrip(".")
         src_ext = src.suffix.lstrip(".").lower()
         if src_ext == target:
@@ -1563,9 +1700,9 @@ class WatchFolder(threading.Thread):
                     pass
 
         try:
-            eng = engine_getter(enable_ml=bool(self.cfg.get("ml_enabled", True)))
+            from .engine import get_engine, subprogress_scope
+            eng = get_engine(enable_ml=bool(self.cfg.get("ml_enabled", True)))
             try:
-                from .engine import subprogress_scope
                 scope_cm: Any = subprogress_scope(_watch_sub_cb if popup is not None else None)
             except Exception:
                 scope_cm = contextlib.nullcontext()
@@ -1599,18 +1736,24 @@ class WatchFolder(threading.Thread):
 # --------------------------------------------------------------------------- #
 
 _INSTANCE_MUTEX_HANDLE: Any = None
+_GLOBAL_DAEMON_MUTEX_HANDLE: Any = None
 
 
 def _release_single_instance() -> None:
     """Release the Win32 singleton mutex and remove stale daemon.pid on clean exit."""
-    global _INSTANCE_MUTEX_HANDLE
+    global _INSTANCE_MUTEX_HANDLE, _GLOBAL_DAEMON_MUTEX_HANDLE
     h = _INSTANCE_MUTEX_HANDLE
+    h_glob = _GLOBAL_DAEMON_MUTEX_HANDLE
     _INSTANCE_MUTEX_HANDLE = None
-    if h and IS_WINDOWS:
+    _GLOBAL_DAEMON_MUTEX_HANDLE = None
+    if (h or h_glob) and IS_WINDOWS:
         try:
             k32 = ctypes.WinDLL("kernel32")
             k32.CloseHandle.argtypes = [ctypes.c_void_p]
-            k32.CloseHandle(h)
+            if h:
+                k32.CloseHandle(h)
+            if h_glob:
+                k32.CloseHandle(h_glob)
         except Exception:
             pass
     try:
@@ -1621,7 +1764,7 @@ def _release_single_instance() -> None:
 
 def acquire_single_instance() -> bool:
     """Return True if this process is the only ClickShift daemon."""
-    global _INSTANCE_MUTEX_HANDLE
+    global _INSTANCE_MUTEX_HANDLE, _GLOBAL_DAEMON_MUTEX_HANDLE
     d = _active_data_dir()
     pid_file = d / "daemon.pid"
     try:
@@ -1642,6 +1785,13 @@ def acquire_single_instance() -> bool:
                     k32.CloseHandle(handle)
                     return False
                 _INSTANCE_MUTEX_HANDLE = handle
+                # Also expose a lightweight session marker mutex for ClickShiftStub.exe --startup
+                # when running against the real user profile (skipped for isolated test homes).
+                default_home = os.path.normcase(os.path.abspath(str(Path.home() / ".clickshift")))
+                if norm_dir == default_home and not _is_pytest_running():
+                    gh = k32.CreateMutexW(None, False, "Local\\ClickShiftDaemonActive")
+                    if gh:
+                        _GLOBAL_DAEMON_MUTEX_HANDLE = gh
                 pid_file.write_text(str(os.getpid()), encoding="utf-8")
                 return True
         if pid_file.exists():
@@ -1758,12 +1908,8 @@ class DaemonIPCServer(threading.Thread):
             pass
 
     def run(self) -> None:
-        from .engine import get_engine
-        # Pre-warm the singleton engine on daemon start
-        try:
-            get_engine(enable_ml=bool(self.cfg.get("ml_enabled", True)))
-        except Exception:
-            pass
+        # Keep daemon startup ultra-light: do NOT import clickshift.engine, numpy,
+        # or cloud sync until the first actual conversion request arrives.
         while not self.stop_event.is_set():
             try:
                 conn, _ = self._sock.accept()
@@ -1840,8 +1986,6 @@ class DaemonIPCServer(threading.Thread):
                 break
 
     def _handle(self, conn) -> None:
-        from .engine import get_engine
-        from .formats import ConversionResult
         try:
             conn.settimeout(10.0)
             with conn:
@@ -1897,6 +2041,8 @@ class DaemonIPCServer(threading.Thread):
                 def _worker() -> None:
                     expected_total = 1 if action == "combine_images" else len(req.get("jobs") or [])
                     try:
+                        _restore_process_priority_normal()
+                        from .engine import get_engine
                         eng = get_engine(enable_ml=enable_ml)
 
                         def on_done(res):
@@ -1925,6 +2071,7 @@ class DaemonIPCServer(threading.Thread):
                             except TypeError:
                                 eng.convert_many(jobs, progress=on_done)
                     except Exception as w_exc:
+                        from .formats import ConversionResult
                         _log(f"ipc job worker error: {w_exc}")
                         raw_jobs = req.get("jobs") or []
                         raw_files = req.get("files") or []
@@ -2194,8 +2341,10 @@ def perform_background_update_check(
         return "error"
 
 
-def run_daemon(headless: bool = False) -> int:
+def run_daemon(headless: bool = False, startup_mode: bool = False) -> int:
     """Main entry for `ClickShift.exe run` - stays alive forever."""
+    if startup_mode:
+        _set_process_priority_below_normal()
     cfg = load_config()
     if not acquire_single_instance():
         _log("another instance already running; exiting")
@@ -2215,7 +2364,11 @@ def run_daemon(headless: bool = False) -> int:
         _log(f"ipc server unavailable: {exc}")
     watch = None
     if cfg.get("watch_enabled", True):
-        watch = WatchFolder(Path(cfg["watch_folder"]), cfg)
+        watch = WatchFolder(
+            Path(cfg["watch_folder"]),
+            cfg,
+            initial_delay_s=15.0 if startup_mode else 0.0,
+        )
         watch.start()
         globals()["_ACTIVE_WATCH"] = watch
     if headless or not IS_WINDOWS:
@@ -2292,7 +2445,8 @@ def run_daemon(headless: bool = False) -> int:
                 update_lock.release()
 
         def _auto_update_loop() -> None:
-            if update_stop.wait(5.0):
+            initial_wait_s = 120.0 if startup_mode else 30.0
+            if update_stop.wait(initial_wait_s):
                 return
             while not update_stop.is_set():
                 cur_cfg = load_config()
