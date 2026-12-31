@@ -12,11 +12,15 @@ a = Analysis(
     [str(ROOT / "entry_point.py")],
     pathex=[str(ROOT / "src")],
     binaries=[],
-    datas=[(str(ROOT / "assets"), "assets")] if (ROOT / "assets").exists() else [],
+    datas=(
+        ([(str(ROOT / "assets"), "assets")] if (ROOT / "assets").exists() else [])
+        + ([(str(ROOT / "src" / "clickshift" / "data"), "clickshift/data")]
+           if (ROOT / "src" / "clickshift" / "data").exists() else [])
+    ),
     hiddenimports=[
         "clickshift.formats",
         "clickshift.engine", "clickshift.learning", "clickshift.monitor", "clickshift.cli",
-        "clickshift.cloud", "clickshift.debuglog", "clickshift.updater",
+        "clickshift.cloud", "clickshift.debuglog", "clickshift.updater", "clickshift.quality_gate",
         # Dynamically imported backends and Windows-only modules:
         "win32com.client", "pythoncom", "pywintypes",
         "pystray", "pystray._win32",

@@ -443,6 +443,133 @@ def test_pytest_guard_blocks_real_registry_and_rejects_python_exe_path(tmp_path,
     assert monitor._is_python_interpreter(r"C:\Users\user\AppData\Local\ClickShift\ClickShift.exe") is False
 
 
+def test_startup_uses_lightweight_native_stub_when_available(tmp_path, monkeypatch):
+    """Frozen builds must register the tiny ClickShiftStub.exe --startup launcher
+    and automatically upgrade legacy direct-EXE or stale-version Run entries."""
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    stub_v1 = b"MZ_STUB_V1"
+    (assets / "ClickShiftStub.exe").write_bytes(stub_v1)
+
+    local_app = tmp_path / "localappdata"
+    exe_v1 = tmp_path / "ClickShift-v1.0.33.exe"
+    exe_v1.write_bytes(b"MZ_APP_V1")
+    exe_v2 = tmp_path / "ClickShift-v1.0.34.exe"
+    exe_v2.write_bytes(b"MZ_APP_V2")
+
+    store: dict[str, dict[str, tuple[object, int]]] = {
+        monitor.RUN_KEY: {"ClickShift": (f'"{exe_v1}" run', 1)},
+    }
+
+    class FakeKey:
+        def __init__(self, path: str):
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class FakeWinReg:
+        HKEY_CURRENT_USER = 1
+        REG_SZ = 1
+        REG_BINARY = 3
+        KEY_SET_VALUE = 2
+
+        def OpenKey(self, _root, subkey, *_a):
+            if subkey not in store:
+                raise FileNotFoundError(subkey)
+            return FakeKey(subkey)
+
+        def CreateKey(self, _root, subkey):
+            store.setdefault(subkey, {})
+            return FakeKey(subkey)
+
+        def CreateKeyEx(self, _root, subkey, *_a):
+            store.setdefault(subkey, {})
+            return FakeKey(subkey)
+
+        def QueryValueEx(self, key, name):
+            if name not in store[key.path]:
+                raise FileNotFoundError(name)
+            return store[key.path][name]
+
+        def SetValueEx(self, key, name, _res, typ, val):
+            store[key.path][name] = (val, typ)
+
+        def DeleteValue(self, key, name):
+            if name not in store[key.path]:
+                raise FileNotFoundError(name)
+            del store[key.path][name]
+
+    monkeypatch.setattr(monitor, "IS_WINDOWS", True)
+    monkeypatch.setattr(monitor, "winreg", FakeWinReg())
+    monkeypatch.setattr(monitor, "_assets_dir", lambda: assets)
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe_v1))
+
+    # Legacy direct-EXE Run entry must trigger upgrade to lightweight stub
+    assert monitor.is_startup_registered() is False
+
+    # register_startup deploys ClickShiftStub.exe and registers "<stub> --startup"
+    assert monitor.register_startup() is True
+    deployed_stub = local_app / "ClickShift" / "ClickShiftStub.exe"
+    assert deployed_stub.is_file()
+    assert deployed_stub.read_bytes() == stub_v1
+    run_val = str(store[monitor.RUN_KEY]["ClickShift"][0])
+    assert "ClickShiftStub.exe" in run_val and "--startup" in run_val
+    assert store[r"Software\ClickShift"]["ExePath"][0] == str(exe_v1)
+    assert monitor.is_startup_registered() is True
+
+    # Moving to a newer EXE version invalidates registration until refreshed
+    monkeypatch.setattr(sys, "executable", str(exe_v2))
+    assert monitor.is_startup_registered() is False
+    assert monitor.register_startup() is True
+    assert store[r"Software\ClickShift"]["ExePath"][0] == str(exe_v2)
+    assert monitor.is_startup_registered() is True
+
+    # Updating bundled ClickShiftStub.exe binary triggers atomic stub refresh
+    stub_v2 = b"MZ_STUB_V2_UPDATED"
+    (assets / "ClickShiftStub.exe").write_bytes(stub_v2)
+    assert monitor.is_startup_registered() is False
+    assert monitor.register_startup() is True
+    assert deployed_stub.read_bytes() == stub_v2
+    assert monitor.is_startup_registered() is True
+
+
+def test_daemon_idle_startup_is_lazy_and_cli_accepts_startup_flag(tmp_path):
+    """Starting DaemonIPCServer + WatchFolder on an empty folder must NOT eagerly
+    import clickshift.engine, learning, cloud, numpy, cv2, or pymupdf."""
+    import subprocess
+    from clickshift import cli
+
+    parsed = cli.build_parser().parse_args(["run", "--headless", "--startup"])
+    assert parsed.headless is True and parsed.startup is True
+
+    probe = (
+        "import os, sys, time; from pathlib import Path; "
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent.parent / 'src')!r}); "
+        f"os.environ['CLICKSHIFT_HOME'] = {str(tmp_path / 'home')!r}; "
+        f"drop = Path({str(tmp_path / 'drop')!r}); drop.mkdir(parents=True, exist_ok=True); "
+        "from clickshift import monitor; "
+        "cfg = monitor.load_config(); "
+        "ipc = monitor.DaemonIPCServer(cfg); ipc.start_and_publish(); "
+        "wf = monitor.WatchFolder(drop, cfg, initial_delay_s=5.0); wf.start(); "
+        "time.sleep(0.15); "
+        "heavy = [m for m in ('clickshift.engine', 'clickshift.learning', 'clickshift.cloud', "
+        "'numpy', 'cv2', 'pymupdf', 'fitz', 'pdf2docx') if m in sys.modules]; "
+        "wf.stop_event.set(); ipc.stop(); wf.join(timeout=1.5); "
+        "assert not heavy, f'Eagerly imported heavy modules on idle startup: {heavy}'; "
+        "print('LAZY_STARTUP_OK')"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "LAZY_STARTUP_OK" in proc.stdout
+
+
+
 
 
 

@@ -40,6 +40,7 @@ import html as _html_mod
 import importlib
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -284,6 +285,30 @@ def _patch_pdf2docx_compat() -> None:
                 cls = getattr(fitz, cls_name, None)
                 if cls is not None and not hasattr(cls, "get_area"):
                     setattr(cls, "get_area", lambda self: abs(self))
+        except Exception:
+            pass
+        # Guard pdf2docx's ImagesExtractor._recover_pixmap against alpha-only masks with colorspace=None
+        try:
+            im_mod: Any = importlib.import_module("pdf2docx.image.ImagesExtractor")
+            ie_cls = getattr(im_mod, "ImagesExtractor", None)
+            if ie_cls is not None and hasattr(ie_cls, "_recover_pixmap") and not getattr(ie_cls, "_clickshift_cs_patched", False):
+                _orig_recover = ie_cls._recover_pixmap
+
+                @staticmethod
+                def _safe_recover_pixmap(doc: Any, item: Any) -> Any:
+                    try:
+                        return _orig_recover(doc, item)
+                    except ValueError as exc:
+                        if "colorspace must not be None" in str(exc):
+                            _fitz = _import_fitz()
+                            base = _fitz.Pixmap(doc, item[0])
+                            gray = _fitz.Pixmap(_fitz.csGRAY, base.irect, False)
+                            gray.clear_with(255)
+                            return _fitz.Pixmap(_fitz.csRGB, gray)
+                        raise
+
+                ie_cls._recover_pixmap = _safe_recover_pixmap
+                ie_cls._clickshift_cs_patched = True
         except Exception:
             pass
         _patch_pdf2docx_opacity()
@@ -932,6 +957,14 @@ def _snapshot_process_pids(exe_name_lower: str) -> set[int]:
             ]
 
         k32 = ctypes_mod.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes_mod.c_uint32, ctypes_mod.c_uint32]
+        k32.CreateToolhelp32Snapshot.restype = ctypes_mod.c_void_p
+        k32.Process32FirstW.argtypes = [ctypes_mod.c_void_p, ctypes_mod.c_void_p]
+        k32.Process32FirstW.restype = ctypes_mod.c_int
+        k32.Process32NextW.argtypes = [ctypes_mod.c_void_p, ctypes_mod.c_void_p]
+        k32.Process32NextW.restype = ctypes_mod.c_int
+        k32.CloseHandle.argtypes = [ctypes_mod.c_void_p]
+        k32.CloseHandle.restype = ctypes_mod.c_int
         TH32CS_SNAPPROCESS = 0x00000002
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if not snap or snap == ctypes_mod.c_void_p(-1).value:
@@ -962,13 +995,87 @@ def _terminate_owned_pid(pid: Optional[int], expected_exe_lower: str) -> None:
         return
     try:
         k32 = ctypes_mod.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes_mod.c_uint32, ctypes_mod.c_int, ctypes_mod.c_uint32]
+        k32.OpenProcess.restype = ctypes_mod.c_void_p
+        k32.TerminateProcess.argtypes = [ctypes_mod.c_void_p, ctypes_mod.c_uint]
+        k32.TerminateProcess.restype = ctypes_mod.c_int
+        k32.WaitForSingleObject.argtypes = [ctypes_mod.c_void_p, ctypes_mod.c_uint32]
+        k32.WaitForSingleObject.restype = ctypes_mod.c_uint32
+        k32.CloseHandle.argtypes = [ctypes_mod.c_void_p]
+        k32.CloseHandle.restype = ctypes_mod.c_int
         PROCESS_TERMINATE = 0x0001
-        hproc = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        SYNCHRONIZE = 0x00100000
+        hproc = k32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, int(pid))
         if hproc:
             try:
                 k32.TerminateProcess(hproc, 1)
+                k32.WaitForSingleObject(hproc, 1500)
             finally:
                 k32.CloseHandle(hproc)
+    except Exception:
+        pass
+
+
+def _terminate_owned_pids(pids: Sequence[int] | set[int], expected_exe_lower: str) -> None:
+    for p in list(pids):
+        _terminate_owned_pid(p, expected_exe_lower)
+
+
+def _hwnd_to_pid(hwnd: int) -> Optional[int]:
+    """Resolve owning PID for a Win32 HWND via GetWindowThreadProcessId."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    ctypes_mod: Any = _opt_import("ctypes")
+    if ctypes_mod is None or not hasattr(ctypes_mod, "WinDLL"):
+        return None
+    try:
+        u32 = ctypes_mod.WinDLL("user32", use_last_error=True)
+        u32.GetWindowThreadProcessId.argtypes = [ctypes_mod.c_void_p, ctypes_mod.c_void_p]
+        u32.GetWindowThreadProcessId.restype = ctypes_mod.c_uint32
+        pid = ctypes_mod.c_uint32(0)
+        u32.GetWindowThreadProcessId(ctypes_mod.c_void_p(int(hwnd)), ctypes_mod.byref(pid))
+        return int(pid.value) if pid.value else None
+    except Exception:
+        return None
+
+
+_WORD_PDF_WARN_SET = False
+
+
+def _ensure_word_pdf_warning_disabled() -> None:
+    """Suppress Word's invisible modal 'Word will now convert your PDF...' dialog via HKCU registry."""
+    global _WORD_PDF_WARN_SET
+    if _WORD_PDF_WARN_SET or not IS_WINDOWS or winreg is None:
+        return
+    if ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules) and os.environ.get("CLICKSHIFT_ALLOW_PYTEST_REGISTRY") != "1":
+        _WORD_PDF_WARN_SET = True
+        return
+    try:
+        base_key = r"Software\Microsoft\Office"
+        versions: list[str] = []
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base_key) as rk:
+                i = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(rk, i)
+                        if sub and sub[0].isdigit() and "." in sub:
+                            versions.append(sub)
+                        i += 1
+                    except OSError:
+                        break
+        except OSError:
+            versions = ["16.0"]
+        if not versions:
+            versions = ["16.0"]
+        for ver in versions:
+            opt_path = f"{base_key}\\{ver}\\Word\\Options"
+            try:
+                with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, opt_path, 0, winreg.KEY_SET_VALUE) as ok:
+                    winreg.SetValueEx(ok, "DisableConvertPdfWarning", 0, winreg.REG_DWORD, 1)
+            except OSError:
+                continue
+        _WORD_PDF_WARN_SET = True
     except Exception:
         pass
 
@@ -978,83 +1085,158 @@ class _OfficeStaWorker:
 
     IDLE_TIMEOUT_S = 45.0
     CALL_TIMEOUT_S = 90.0
+    MAX_JOBS_PER_INSTANCE = 30
 
     def __init__(self, app_name: str, progid: str) -> None:
         self.app_name = app_name
         self.progid = progid
         self._q: "queue.Queue" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
-        self._owned_pid: Optional[int] = None
+        self._stop_ev: threading.Event = threading.Event()
+        self._owned_pids: set[int] = set()
+        self._owned_helpers: dict[str, set[int]] = {}
         self._lock = threading.Lock()
 
-    def _ensure_thread(self) -> None:
+    @property
+    def _owned_pid(self) -> Optional[int]:
         with self._lock:
-            if self._thread is None or not self._thread.is_alive():
+            return max(self._owned_pids) if self._owned_pids else None
+
+    @_owned_pid.setter
+    def _owned_pid(self, value: Optional[int]) -> None:
+        with self._lock:
+            self._owned_pids = {int(value)} if value else set()
+
+    def _ensure_thread(self) -> tuple[queue.Queue, threading.Event]:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive() or self._stop_ev.is_set():
+                self._q = queue.Queue()
+                self._stop_ev = threading.Event()
+                q_local = self._q
+                stop_local = self._stop_ev
                 self._thread = threading.Thread(
-                    target=self._loop, daemon=True, name=f"clickshift-com-{self.app_name}"
+                    target=self._loop,
+                    args=(q_local, stop_local),
+                    daemon=True,
+                    name=f"clickshift-com-{self.app_name}",
                 )
                 self._thread.start()
+            return self._q, self._stop_ev
 
-    def submit(self, fn: Callable[[Any], None], timeout_s: Optional[float] = None) -> None:
-        self._ensure_thread()
+    def submit(
+        self,
+        fn: Callable[[Any], None],
+        timeout_s: Optional[float] = None,
+        helper_exes: Sequence[str] = (),
+    ) -> None:
+        q_local, stop_local = self._ensure_thread()
         eff_timeout = float(timeout_s) if (timeout_s is not None and timeout_s > 0) else self.CALL_TIMEOUT_S
+        pre_helpers: dict[str, set[int]] = {
+            h.lower(): _snapshot_process_pids(h.lower()) for h in helper_exes if h
+        }
         res_q: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
-        self._q.put((fn, res_q))
+        cancel_ev = threading.Event()
+        q_local.put((fn, res_q, cancel_ev))
         try:
             ok, payload = res_q.get(timeout=eff_timeout)
         except queue.Empty as exc:
-            # Detach hung STA thread and terminate ONLY an exclusively owned Office PID
-            owned_pid: Optional[int] = None
+            # Mark cancelled BEFORE terminating PIDs so detached STA thread NEVER retries & respawns zombies!
+            cancel_ev.set()
+            stop_local.set()
             with self._lock:
-                self._thread = None
-                owned_pid = self._owned_pid
-                self._owned_pid = None
-            if owned_pid:
-                _terminate_owned_pid(owned_pid, _OFFICE_EXE_NAMES.get(self.app_name, ""))
+                if self._stop_ev is stop_local:
+                    self._thread = None
+                pids_to_kill = set(self._owned_pids)
+                self._owned_pids.clear()
+                helpers_to_kill: dict[str, set[int]] = {k: set(v) for k, v in self._owned_helpers.items()}
+                self._owned_helpers.clear()
+            for h_exe, pre_set in pre_helpers.items():
+                new_h = _snapshot_process_pids(h_exe) - pre_set
+                if new_h:
+                    helpers_to_kill.setdefault(h_exe, set()).update(new_h)
+            if pids_to_kill:
+                _terminate_owned_pids(pids_to_kill, _OFFICE_EXE_NAMES.get(self.app_name, ""))
+            for h_exe, h_pids in helpers_to_kill.items():
+                if h_pids:
+                    _terminate_owned_pids(h_pids, h_exe)
             raise TimeoutError(
                 f"{self.progid} COM automation timed out after {int(eff_timeout)}s"
             ) from exc
+        if pre_helpers:
+            with self._lock:
+                for h_exe, pre_set in pre_helpers.items():
+                    new_h = _snapshot_process_pids(h_exe) - pre_set
+                    if new_h:
+                        self._owned_helpers.setdefault(h_exe, set()).update(new_h)
         if not ok:
             raise payload
 
     def shutdown(self, wait_timeout: float = 3.0) -> None:
         th: Optional[threading.Thread] = None
         with self._lock:
+            self._stop_ev.set()
             if self._thread and self._thread.is_alive():
                 th = self._thread
                 self._q.put(None)
                 self._thread = None
+            pids_snap = set(self._owned_pids)
+            helpers_snap = {k: set(v) for k, v in self._owned_helpers.items()}
         if th is not None and th is not threading.current_thread():
             th.join(timeout=wait_timeout)
+        with self._lock:
+            rem_pids = set(self._owned_pids) | pids_snap
+            self._owned_pids.clear()
+            rem_helpers = {k: set(v) for k, v in self._owned_helpers.items()}
+            for k, v in helpers_snap.items():
+                rem_helpers.setdefault(k, set()).update(v)
+            self._owned_helpers.clear()
+        if rem_pids:
+            _terminate_owned_pids(rem_pids, _OFFICE_EXE_NAMES.get(self.app_name, ""))
+        for h_exe, h_pids in rem_helpers.items():
+            if h_pids:
+                _terminate_owned_pids(h_pids, h_exe)
 
-    def _spawn_app(self) -> Any:
+    def _spawn_app(self) -> tuple[Any, set[int]]:
         exe_lower = _OFFICE_EXE_NAMES.get(self.app_name, "")
         pre_pids = _snapshot_process_pids(exe_lower) if exe_lower else set()
         win32_client: Any = importlib.import_module("win32com.client")
         app = win32_client.DispatchEx(self.progid)
-        post_pids = _snapshot_process_pids(exe_lower) if exe_lower else set()
-        new_pids = post_pids - pre_pids
-        owned_pid: Optional[int] = None
-        if len(new_pids) == 1:
-            cand_pid = next(iter(new_pids))
-            # Extra safety for single-instance servers (PowerPoint): confirm 0 open docs
-            open_count = 0
+        owned_pids: set[int] = set()
+        # 1. Direct HWND -> PID lookup (exact even if user already has Office open)
+        for hwnd_attr in ("Hwnd", "HWND"):
             try:
-                if self.app_name == "powerpoint":
-                    open_count = int(app.Presentations.Count)
-                elif self.app_name == "word":
-                    open_count = int(app.Documents.Count)
-                elif self.app_name == "excel":
-                    open_count = int(app.Workbooks.Count)
+                hv = int(getattr(app, hwnd_attr, 0) or 0)
+                if hv:
+                    hp = _hwnd_to_pid(hv)
+                    if hp and hp not in pre_pids:
+                        owned_pids.add(hp)
             except Exception:
+                pass
+        # 2. Capture ALL newly spawned Click-to-Run / DcomLaunch PIDs (strictly excluding pre_pids!)
+        if exe_lower:
+            new_pids: set[int] = set()
+            for _ in range(5):
+                post_pids = _snapshot_process_pids(exe_lower)
+                new_pids = post_pids - pre_pids
+                if new_pids:
+                    break
+                time.sleep(0.05)
+            if new_pids:
                 open_count = 0
-            if open_count == 0:
-                owned_pid = cand_pid
+                try:
+                    if self.app_name == "powerpoint":
+                        open_count = int(app.Presentations.Count)
+                    elif self.app_name == "word":
+                        open_count = int(app.Documents.Count)
+                    elif self.app_name == "excel":
+                        open_count = int(app.Workbooks.Count)
+                except Exception:
+                    open_count = 0
+                if open_count == 0 or not pre_pids:
+                    owned_pids.update(new_pids)
         with self._lock:
-            self._owned_pid = owned_pid
+            self._owned_pids.update(owned_pids)
         if self.app_name == "powerpoint":
-            # PowerPoint uses ppAlertsNone=1 (0 is rejected and leaves ppAlertsAll=2)
-            # and disallows Visible=False / ScreenUpdating=False.
             attrs: tuple[tuple[str, Any], ...] = (("DisplayAlerts", 1),)
         else:
             attrs = (("Visible", False), ("DisplayAlerts", 0), ("ScreenUpdating", False))
@@ -1063,21 +1245,59 @@ class _OfficeStaWorker:
                 setattr(app, attr, val)
             except Exception:
                 pass
+        if self.app_name == "word":
+            try:
+                app.Options.ConfirmConversions = False
+            except Exception:
+                pass
         if _office_disable_macros_enabled():
             try:
                 app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
             except Exception:
                 pass
-        return app
+        return app, owned_pids
 
-    def _quit_app(self, app: Any) -> None:
+    def _quit_app(self, app_ref: Any, owned_pids: Optional[set[int]] = None) -> None:
         with self._lock:
-            self._owned_pid = None
+            pids = set(owned_pids or ()) | set(self._owned_pids)
+            self._owned_pids.difference_update(pids)
+            helpers = {k: set(v) for k, v in self._owned_helpers.items()}
+            self._owned_helpers.clear()
+        # Accept either a single-element list [app] (so the caller holds zero extra COM refs) or raw app
+        if isinstance(app_ref, list):
+            app = app_ref.pop() if app_ref else None
+        else:
+            app = app_ref
+        app_ref = None
         if app is not None:
             try:
-                app.Quit()
+                if self.app_name == "word":
+                    app.Quit(SaveChanges=0)
+                else:
+                    app.Quit()
             except Exception:
                 pass
+        # Drop the final COM proxy reference BEFORE polling process exit (COM refcount keeps Office alive!)
+        app = None
+        gc.collect()
+        exe_lower = _OFFICE_EXE_NAMES.get(self.app_name, "")
+        if pids and exe_lower:
+            for _ in range(10):
+                alive = pids & _snapshot_process_pids(exe_lower)
+                if not alive:
+                    break
+                time.sleep(0.1)
+            else:
+                _terminate_owned_pids(pids, exe_lower)
+        for h_exe, h_pids in helpers.items():
+            if not h_pids:
+                continue
+            for _ in range(3):
+                if not (h_pids & _snapshot_process_pids(h_exe)):
+                    break
+                time.sleep(0.1)
+            else:
+                _terminate_owned_pids(h_pids, h_exe)
 
     @staticmethod
     def _is_rpc_disconnect(exc: BaseException) -> bool:
@@ -1087,42 +1307,65 @@ class _OfficeStaWorker:
         msg = str(exc).upper()
         return "RPC" in msg or "SERVER_UNAVAILABLE" in msg or "DISCONNECTED" in msg
 
-    def _loop(self) -> None:
+    def _loop(self, q_local: "queue.Queue", stop_local: threading.Event) -> None:
         pythoncom: Any = importlib.import_module("pythoncom")
         pythoncom.CoInitialize()
-        app = None
+        app_box: list[Any] = []
+        local_pids: set[int] = set()
+        jobs_on_app = 0
         try:
-            while True:
+            while not stop_local.is_set():
                 try:
-                    item = self._q.get(timeout=self.IDLE_TIMEOUT_S)
+                    item = q_local.get(timeout=self.IDLE_TIMEOUT_S)
                 except queue.Empty:
-                    # Idle timeout expired -> release COM server until next batch
-                    self._quit_app(app)
-                    app = None
+                    self._quit_app(app_box, local_pids)
+                    local_pids.clear()
+                    jobs_on_app = 0
                     continue
-                if item is None:
+                if item is None or stop_local.is_set():
                     break
-                fn, res_q = item
+                fn, res_q, cancel_ev = item
+                if cancel_ev.is_set() or stop_local.is_set():
+                    continue
                 try:
-                    if app is None:
-                        app = self._spawn_app()
+                    if not app_box or jobs_on_app >= self.MAX_JOBS_PER_INSTANCE:
+                        if app_box:
+                            self._quit_app(app_box, local_pids)
+                            local_pids.clear()
+                            jobs_on_app = 0
+                        new_app, local_pids = self._spawn_app()
+                        app_box.append(new_app)
+                        del new_app
                     try:
-                        fn(app)
+                        fn(app_box[0])
+                        jobs_on_app += 1
                     except Exception as first_exc:
-                        if not self._is_rpc_disconnect(first_exc):
+                        if cancel_ev.is_set() or stop_local.is_set() or not self._is_rpc_disconnect(first_exc):
                             raise
-                        # Retry once with a fresh COM process only if RPC server died
-                        self._quit_app(app)
-                        app = self._spawn_app()
-                        fn(app)
-                    res_q.put((True, None))
+                        self._quit_app(app_box, local_pids)
+                        local_pids.clear()
+                        jobs_on_app = 0
+                        if cancel_ev.is_set() or stop_local.is_set():
+                            raise
+                        new_app, local_pids = self._spawn_app()
+                        app_box.append(new_app)
+                        del new_app
+                        fn(app_box[0])
+                        jobs_on_app += 1
+                    if not cancel_ev.is_set():
+                        res_q.put((True, None))
                 except Exception as exc:
-                    if self._is_rpc_disconnect(exc):
-                        self._quit_app(app)
-                        app = None
-                    res_q.put((False, exc))
+                    if cancel_ev.is_set() or stop_local.is_set() or self._is_rpc_disconnect(exc):
+                        self._quit_app(app_box, local_pids)
+                        local_pids.clear()
+                        jobs_on_app = 0
+                    if not cancel_ev.is_set():
+                        res_q.put((False, exc))
+                    if cancel_ev.is_set() or stop_local.is_set():
+                        break
         finally:
-            self._quit_app(app)
+            self._quit_app(app_box, local_pids)
+            local_pids.clear()
             pythoncom.CoUninitialize()
 
 
@@ -1132,13 +1375,14 @@ class _OfficeComPool:
         self._lock = threading.Lock()
 
     def run(self, app_name: str, progid: str, fn: Callable[[Any], None],
-            timeout_s: Optional[float] = None) -> None:
+            timeout_s: Optional[float] = None,
+            helper_exes: Sequence[str] = ()) -> None:
         with self._lock:
             w = self._workers.get(app_name)
             if w is None:
                 w = _OfficeStaWorker(app_name, progid)
                 self._workers[app_name] = w
-        w.submit(fn, timeout_s=timeout_s)
+        w.submit(fn, timeout_s=timeout_s, helper_exes=helper_exes)
 
     def shutdown(self) -> None:
         with self._lock:
@@ -1273,6 +1517,24 @@ def conv_office_com(src: Path, dst: Path) -> None:
     com_timeout_s = _scaled_backend_timeout(
         src_bytes, base_s=90.0, per_mb_s=4.5, min_s=_OfficeStaWorker.CALL_TIMEOUT_S, max_s=900.0
     )
+    if app_name == "word" and s_in in ("html", "htm") and src_bytes > 2 * 1024 * 1024:
+        com_timeout_s = min(com_timeout_s, 45.0)
+    if app_name == "word" and s_in == "pdf":
+        _ensure_word_pdf_warning_disabled()
+        # Guard against multi-hundred-page PDF textbooks stalling Word COM PDF reflow
+        if BACKENDS.pymupdf:
+            try:
+                _fdoc = _import_fitz().open(str(src))
+                try:
+                    if len(_fdoc) > 150:
+                        raise RuntimeError(f"PDF has {len(_fdoc)} pages; skipping Word COM PDF reflow (>150 pages)")
+                finally:
+                    _fdoc.close()
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+        com_timeout_s = min(com_timeout_s, 45.0 if src_bytes <= 5 * 1024 * 1024 else 90.0)
     wanted = Path(dst)
     wanted.parent.mkdir(parents=True, exist_ok=True)
     if wanted.exists():
@@ -1291,6 +1553,21 @@ def conv_office_com(src: Path, dst: Path) -> None:
 
     try:
         safe_src = _sanitize_ooxml_for_com(src.resolve(), _lazy_tmp_dir)
+        # Stage UTF-8 CSV/TSV with UTF-8 BOM so Excel decodes Arabic & Unicode instead of Windows-1252 mojibake
+        if app_name == "excel" and s_in in ("csv", "tsv"):
+            try:
+                raw_csv = safe_src.read_bytes()
+                if (
+                    raw_csv
+                    and not raw_csv.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"))
+                    and any(b >= 0x80 for b in raw_csv)
+                ):
+                    raw_csv.decode("utf-8")
+                    bom_path = _lazy_tmp_dir() / safe_src.name
+                    bom_path.write_bytes(b"\xef\xbb\xbf" + raw_csv)
+                    safe_src = bom_path
+            except Exception:
+                pass
         src_abs = str(safe_src.resolve())
 
         def _do_convert(app: Any) -> None:
@@ -1300,6 +1577,11 @@ def conv_office_com(src: Path, dst: Path) -> None:
                 except Exception:
                     pass
             if app_name == "word":
+                try:
+                    app.DisplayAlerts = 0  # wdAlertsNone
+                    app.Options.ConfirmConversions = False
+                except Exception:
+                    pass
                 doc = app.Documents.Open(
                     src_abs,
                     ConfirmConversions=False,
@@ -1312,6 +1594,19 @@ def conv_office_com(src: Path, dst: Path) -> None:
                     fmt = _FILEFORMAT.get(ext)
                     if ext == "pdf":
                         doc.ExportAsFixedFormat(dst_abs, 17)  # wdExportFormatPDF
+                    elif ext == "txt":
+                        # Positional SaveAs2(wdFormatEncodedText=7, Encoding=65001 UTF-8) preserves Arabic & Unicode cleanly
+                        try:
+                            doc.SaveAs2(dst_abs, 7, False, "", False, "", False, False, False, False, False, 65001)
+                        except Exception:
+                            txt_u = str(doc.Content.Text or "").replace("\r\x07", "\n").replace("\x07", "\t").replace("\r", "\n")
+                            Path(dst_abs).write_text(txt_u, encoding="utf-8-sig")
+                    elif ext in ("html", "htm"):
+                        try:
+                            doc.WebOptions.Encoding = 65001  # msoEncodingUTF8
+                        except Exception:
+                            pass
+                        doc.SaveAs2(dst_abs, FileFormat=8)
                     elif fmt is not None:
                         doc.SaveAs2(dst_abs, FileFormat=fmt)
                     else:
@@ -1322,7 +1617,22 @@ def conv_office_com(src: Path, dst: Path) -> None:
                 wb = app.Workbooks.Open(src_abs, UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True)
                 try:
                     if ext == "pdf":
-                        wb.ExportAsFixedFormat(-1, dst_abs)  # xlTypePDF
+                        # Auto-fit columns and fit wide CSV/sheet tables to 1 page wide so headers never clip or turn into #######
+                        try:
+                            for ws in wb.Worksheets:
+                                ur = ws.UsedRange
+                                ncols_u = int(getattr(getattr(ur, "Columns", None), "Count", 0) or 0)
+                                ws.Columns.AutoFit()
+                                if s_in in ("csv", "tsv") or ncols_u >= 6:
+                                    ps = ws.PageSetup
+                                    if ncols_u >= 6:
+                                        ps.Orientation = 2  # xlLandscape
+                                    ps.Zoom = False
+                                    ps.FitToPagesWide = 1
+                                    ps.FitToPagesTall = False
+                        except Exception:
+                            pass
+                        wb.ExportAsFixedFormat(0, dst_abs)  # xlTypePDF = 0
                     else:
                         wb.SaveAs(dst_abs, FileFormat=_FILEFORMAT.get(ext, 51))
                 finally:
@@ -1344,7 +1654,8 @@ def conv_office_com(src: Path, dst: Path) -> None:
                     except Exception:
                         pass
 
-        _OFFICE_POOL.run(app_name, progid, _do_convert, timeout_s=com_timeout_s)
+        helper_exes = ("pdfreflow.exe",) if (app_name == "word" and s_in == "pdf") else ()
+        _OFFICE_POOL.run(app_name, progid, _do_convert, timeout_s=com_timeout_s, helper_exes=helper_exes)
     except Exception:
         try:
             stage_target.unlink(missing_ok=True)
@@ -1369,6 +1680,28 @@ def conv_office_com(src: Path, dst: Path) -> None:
 def conv_pdf2docx(src: Path, dst: Path) -> None:
     _ensure_stdio()
     _patch_pdf2docx_compat()
+    # Fast pre-flight: pdf2docx does not support scanned/zero-text PDFs or Arabic RTL scripts
+    if BACKENDS.pymupdf:
+        try:
+            _fdoc = _import_fitz().open(str(src))
+            try:
+                n_pg = len(_fdoc)
+                if n_pg == 0:
+                    raise RuntimeError("PDF has 0 pages")
+                sample_idxs = sorted({0, n_pg // 2, max(0, n_pg - 1)}) if n_pg >= 3 else list(range(n_pg))
+                sample_txt = "\n".join((_fdoc[i].get_text("text") or "") for i in sample_idxs)
+                word_cnt = len(re.findall(r"\w{2,}", sample_txt))
+                if word_cnt < 5 and n_pg >= 3:
+                    raise RuntimeError("pdf2docx skipped: scanned/image-only PDF (routing to Word/PyMuPDF fallback)")
+                ar_cnt = len(re.findall(r"[\u0600-\u06FF\uFE70-\uFEFF]", sample_txt))
+                if ar_cnt >= 25 and ar_cnt / max(1, len(sample_txt)) >= 0.15:
+                    raise RuntimeError("pdf2docx skipped: Arabic/RTL PDF (routing to Word COM / Unicode fallback)")
+            finally:
+                _fdoc.close()
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
     pdf2docx_mod: Any = importlib.import_module("pdf2docx")
     cv = pdf2docx_mod.Converter(str(src))
     try:
@@ -1458,7 +1791,7 @@ def conv_pdf_to_docx_pymupdf(src: Path, dst: Path) -> None:
                         spans = line.get("spans", [])
                         if not spans:
                             continue
-                        line_text = "".join(s.get("text", "") for s in spans).strip()
+                        line_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", "".join(s.get("text", "") for s in spans)).strip()
                         if not line_text:
                             continue
                         wrote_any_text = True
@@ -1471,7 +1804,7 @@ def conv_pdf_to_docx_pymupdf(src: Path, dst: Path) -> None:
                             p = doc.add_paragraph()
                             runs_buf: list[tuple[bool, bool, list[str]]] = []
                             for s in spans:
-                                txt = s.get("text", "")
+                                txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", s.get("text", ""))
                                 if not txt:
                                     continue
                                 flags = int(s.get("flags", 0))
@@ -1498,6 +1831,27 @@ def conv_pdf_to_docx_pymupdf(src: Path, dst: Path) -> None:
                     img_bytes = pix.tobytes("jpeg")
                 with io.BytesIO(img_bytes) as bio:
                     doc.add_picture(bio, width=Inches(6.2))
+            else:
+                # Also preserve embedded raster figures/charts on text pages (bounded & deduped per page)
+                seen_page_xrefs: set[int] = set()
+                for img_t in page.get_images(full=True)[:6]:
+                    xref = int(img_t[0])
+                    if xref in seen_page_xrefs:
+                        continue
+                    seen_page_xrefs.add(xref)
+                    try:
+                        img_info = pdf.extract_image(xref)
+                        blob = img_info.get("image") if isinstance(img_info, dict) else None
+                        iw = int(img_info.get("width", 0) or 0) if isinstance(img_info, dict) else 0
+                        ih = int(img_info.get("height", 0) or 0) if isinstance(img_info, dict) else 0
+                        if not blob or iw < 32 or ih < 32:
+                            continue
+                        stream = _normalize_image_stream(blob)
+                        if stream is not None:
+                            w_in = min(5.8, max(1.2, iw / 110.0))
+                            doc.add_picture(stream, width=Inches(w_in))
+                    except Exception:
+                        continue
     finally:
         pdf.close()
     doc.save(str(dst))
@@ -1583,11 +1937,13 @@ def conv_pillow(src: Path, dst: Path) -> None:
             nw = max(1, min(_WEBP_MAX_SIDE, int(round(im.width * scale))))
             nh = max(1, min(_WEBP_MAX_SIDE, int(round(im.height * scale))))
             im = im.resize((nw, nh), Image.LANCZOS)
-        if ext in ("jpeg", "bmp") and im.mode in ("RGBA", "LA", "P"):
-            bg = Image.new("RGB", im.size, (255, 255, 255))
-            rgba = im.convert("RGBA") if im.mode != "RGBA" else im
-            bg.paste(rgba, mask=rgba.getchannel("A"))
-            im = bg
+        if ext in ("jpeg", "bmp") and (
+            im.mode in ("RGBA", "LA", "PA")
+            or (im.mode == "P" and "transparency" in getattr(im, "info", {}))
+        ):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            im = Image.alpha_composite(bg, rgba).convert("RGB")
         elif ext in ("jpeg", "bmp") and im.mode not in ("RGB", "L"):
             im = im.convert("RGB")
         elif ext == "ico" and im.mode not in ("RGBA", "RGB"):
@@ -1596,8 +1952,24 @@ def conv_pillow(src: Path, dst: Path) -> None:
         q = _IMG_QUALITY.get(ext)
         if q is not None and ext in ("jpeg", "webp"):
             save_kw["quality"] = q
+        if ext == "ico":
+            # Always include exact (im.width, im.height) frame so Pillow never drops the max resolution on non-square or tiny images
+            ico_sizes = [(im.width, im.height)]
+            if im.width == im.height:
+                for s_cand in (128, 64, 48, 32, 16):
+                    if s_cand < im.width:
+                        ico_sizes.append((s_cand, s_cand))
+            save_kw["sizes"] = ico_sizes
         if ext == "webp":
-            save_kw["method"] = 4 if (im.width * im.height) <= 25_000_000 else 2
+            src_suf = src.suffix.lstrip(".").lower()
+            is_palette_or_icon = (
+                src_suf in ("gif", "ico", "bmp") or getattr(im_orig, "mode", "") == "P"
+            )
+            if is_palette_or_icon and (im.width * im.height) <= 4_000_000:
+                save_kw["lossless"] = True
+                save_kw["method"] = 4
+            else:
+                save_kw["method"] = 4 if (im.width * im.height) <= 25_000_000 else 2
         if ext in ("tif", "tiff"):
             save_kw["compression"] = "tiff_adobe_deflate"
         if ext == "png" and (im.width * im.height) <= 16_000_000:
@@ -1671,8 +2043,161 @@ def _stream_tell_bytes(rfh: Any, fallback_pos: int, max_bytes: int) -> int:
     return min(max_bytes, max(0, fallback_pos))
 
 
+def _html_to_markdown(raw_html: str) -> str:
+    """Convert HTML into clean GitHub-Flavored Markdown/text (stripping <style>/<script>/base64 bloat)."""
+    from html.parser import HTMLParser
+
+    class _Parser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.parts: list[str] = []
+            self.skip_depth = 0
+            self.in_pre = False
+            self.in_title = False
+            self.title_buf: list[str] = []
+            self.has_heading = False
+            self.in_table = False
+            self.rows: list[list[str]] = []
+            self.cur_row: list[str] = []
+            self.cur_cell: Optional[list[str]] = None
+            self.link_href: Optional[str] = None
+            self.link_buf: list[str] = []
+
+        def _emit(self, s: str) -> None:
+            if self.cur_cell is not None:
+                self.cur_cell.append(s)
+            elif self.link_href is not None:
+                self.link_buf.append(s)
+            else:
+                self.parts.append(s)
+
+        def _flush_table(self) -> None:
+            if not self.rows:
+                return
+            ncols = max((len(r) for r in self.rows), default=0)
+            if ncols >= 1:
+                md_rows: list[str] = []
+                for idx, r in enumerate(self.rows):
+                    padded = [c.replace("|", "\\|").replace("\n", " ").strip() for c in r] + [""] * (ncols - len(r))
+                    md_rows.append("| " + " | ".join(padded[:ncols]) + " |")
+                    if idx == 0:
+                        md_rows.append("| " + " | ".join("---" for _ in range(ncols)) + " |")
+                self.parts.append("\n\n" + "\n".join(md_rows) + "\n\n")
+            self.rows.clear()
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+            t = tag.lower()
+            if t in ("script", "style", "noscript", "svg", "template"):
+                self.skip_depth += 1
+                return
+            if self.skip_depth > 0:
+                return
+            if t == "title":
+                self.in_title = True
+                return
+            if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                self.has_heading = True
+                lvl = int(t[1])
+                self._emit(f"\n\n{'#' * lvl} ")
+            elif t in ("p", "div", "section", "article", "header", "footer", "blockquote"):
+                self._emit("\n\n> " if t == "blockquote" else "\n\n")
+            elif t == "br":
+                self._emit("\n")
+            elif t == "hr":
+                self._emit("\n\n---\n\n")
+            elif t == "li":
+                self._emit("\n- ")
+            elif t == "pre":
+                self.in_pre = True
+                self._emit("\n\n```\n")
+            elif t == "code" and not self.in_pre:
+                self._emit("`")
+            elif t in ("strong", "b"):
+                self._emit("**")
+            elif t in ("em", "i"):
+                self._emit("*")
+            elif t == "a":
+                amap = dict(attrs)
+                href = (amap.get("href") or "").strip()
+                if href and not href.lower().startswith(("javascript:", "data:")):
+                    self.link_href = href
+                    self.link_buf = []
+            elif t == "table":
+                self.in_table = True
+                self.rows = []
+            elif t == "tr" and self.in_table:
+                self.cur_row = []
+            elif t in ("td", "th") and self.in_table:
+                self.cur_cell = []
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t in ("script", "style", "noscript", "svg", "template"):
+                self.skip_depth = max(0, self.skip_depth - 1)
+                return
+            if self.skip_depth > 0:
+                return
+            if t == "title":
+                self.in_title = False
+                return
+            if t in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "section", "article", "blockquote"):
+                self._emit("\n\n")
+            elif t == "pre":
+                self.in_pre = False
+                self._emit("\n```\n\n")
+            elif t == "code" and not self.in_pre:
+                self._emit("`")
+            elif t in ("strong", "b"):
+                self._emit("**")
+            elif t in ("em", "i"):
+                self._emit("*")
+            elif t == "a" and self.link_href is not None:
+                label = "".join(self.link_buf).strip()
+                href = self.link_href
+                self.link_href = None
+                self.link_buf = []
+                if label:
+                    self._emit(f"[{label}]({href})" if label != href else label)
+            elif t in ("td", "th") and self.cur_cell is not None:
+                self.cur_row.append(" ".join("".join(self.cur_cell).split()))
+                self.cur_cell = None
+            elif t == "tr" and self.in_table:
+                if any(c.strip() for c in self.cur_row):
+                    self.rows.append(self.cur_row)
+                self.cur_row = []
+            elif t == "table" and self.in_table:
+                self.in_table = False
+                self._flush_table()
+
+        def handle_data(self, data: str) -> None:
+            if self.skip_depth > 0:
+                return
+            if self.in_title:
+                self.title_buf.append(data)
+                return
+            if self.in_pre:
+                self._emit(data)
+            else:
+                cleaned = re.sub(r"[ \t\r\n]+", " ", data)
+                if cleaned:
+                    self._emit(cleaned)
+
+    p = _Parser()
+    p.feed(raw_html)
+    p.close()
+    body = "".join(p.parts)
+    if not p.has_heading and p.title_buf:
+        title = " ".join("".join(p.title_buf).split()).strip()
+        if title:
+            body = f"# {title}\n\n" + body
+    body = re.sub(r"[ \t]+\n", "\n", body)
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    return body.strip() + "\n"
+
+
 def conv_text_generic(src: Path, dst: Path) -> None:
     ext = dst.suffix.lstrip(".").lower()
+    src_ext = src.suffix.lstrip(".").lower()
     if ext not in TEXT_EXTS:
         raise RuntimeError(f"unsupported text target .{ext}")
     try:
@@ -1681,6 +2206,13 @@ def conv_text_generic(src: Path, dst: Path) -> None:
         src_size = 0
     if src_size <= 8 * 1024 * 1024:
         text, _enc = _read_text_auto(src)
+        text = text.replace("\x00", "")
+        if src_ext in ("html", "htm") and ext in ("md", "markdown", "txt"):
+            text = _html_to_markdown(text)
+            if ext == "txt":
+                text = re.sub(r"^#{1,6}\s+", "", text, flags=re.M)
+            dst.write_text(text, encoding="utf-8-sig")
+            return
         if ext in (TEXT_EXTS - {"html", "htm"}):
             dst.write_text(text, encoding="utf-8-sig")
         else:
@@ -1706,7 +2238,7 @@ def conv_text_generic(src: Path, dst: Path) -> None:
                     chunk = rfh.read(chunk_chars)
                     if not chunk:
                         break
-                    wfh.write(_html_mod.escape(chunk))
+                    wfh.write(_html_mod.escape(chunk.replace("\x00", "")))
                     done_chars += len(chunk)
                     done_bytes = _stream_tell_bytes(rfh, done_chars, src_size)
                     _report_subprogress(done_bytes, max(1, src_size), "Streaming HTML")
@@ -1717,7 +2249,7 @@ def conv_text_generic(src: Path, dst: Path) -> None:
                     chunk = rfh.read(chunk_chars)
                     if not chunk:
                         break
-                    wfh.write(chunk)
+                    wfh.write(chunk.replace("\x00", ""))
                     done_chars += len(chunk)
                     done_bytes = _stream_tell_bytes(rfh, done_chars, src_size)
                     _report_subprogress(done_bytes, max(1, src_size), "Streaming text")
@@ -1868,6 +2400,7 @@ def _write_text_to_docx(text: str, dst: Path, md: bool) -> None:
     docx: Any = importlib.import_module("docx")
     docx_shared: Any = importlib.import_module("docx.shared")
     Pt = docx_shared.Pt
+    text = text.translate(_XML_CTRL_STRIP_TRANS)
     lines = text.splitlines()
     d = docx.Document()
     style = d.styles["Normal"]
@@ -1925,7 +2458,12 @@ def conv_text_to_docx(src: Path, dst: Path) -> None:
         _stream_large_text_to_docx(src, dst, enc=enc, md=md)
         return
     text, _ = _read_text_auto(src)
-    md = src.suffix.lstrip(".").lower() in ("md", "markdown") or bool(_MD_HEURISTIC.search(text[:4000]))
+    src_ext_l = src.suffix.lstrip(".").lower()
+    if src_ext_l in ("html", "htm"):
+        text = _html_to_markdown(text)
+        md = True
+    else:
+        md = src_ext_l in ("md", "markdown") or bool(_MD_HEURISTIC.search(text[:4000]))
     _write_text_to_docx(text, dst, md=md)
 
 
@@ -2457,7 +2995,23 @@ while ($true) {
         $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
         try {
             $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-            $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+            $maxDim = [uint32][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+            $origW = [uint32]$decoder.PixelWidth
+            $origH = [uint32]$decoder.PixelHeight
+            $scaleBack = 1.0
+            if ($maxDim -gt 0 -and ($origW -gt $maxDim -or $origH -gt $maxDim)) {
+                $ratio = [double]$maxDim / [double]([math]::Max($origW, $origH))
+                $newW = [uint32][math]::Max(1, [math]::Floor($origW * $ratio))
+                $newH = [uint32][math]::Max(1, [math]::Floor($origH * $ratio))
+                $scaleBack = [double]$origW / [double]$newW
+                $xform = New-Object Windows.Graphics.Imaging.BitmapTransform
+                $xform.ScaledWidth = $newW
+                $xform.ScaledHeight = $newH
+                $xform.InterpolationMode = [Windows.Graphics.Imaging.BitmapInterpolationMode]::Linear
+                $bitmap = Await ($decoder.GetSoftwareBitmapAsync($decoder.BitmapPixelFormat, $decoder.BitmapAlphaMode, $xform, [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation, [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+            } else {
+                $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+            }
             try {
                 $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
                 $sb = New-Object System.Text.StringBuilder 4096
@@ -2473,10 +3027,10 @@ while ($true) {
                         $firstW = $false
                         $r = $w.BoundingRect
                         [void]$sb.Append('["').Append((Escape-Json $w.Text)).Append('",')
-                        [void]$sb.Append([math]::Round($r.X, 1)).Append(',')
-                        [void]$sb.Append([math]::Round($r.Y, 1)).Append(',')
-                        [void]$sb.Append([math]::Round($r.Width, 1)).Append(',')
-                        [void]$sb.Append([math]::Round($r.Height, 1)).Append(']')
+                        [void]$sb.Append([math]::Round($r.X * $scaleBack, 1)).Append(',')
+                        [void]$sb.Append([math]::Round($r.Y * $scaleBack, 1)).Append(',')
+                        [void]$sb.Append([math]::Round($r.Width * $scaleBack, 1)).Append(',')
+                        [void]$sb.Append([math]::Round($r.Height * $scaleBack, 1)).Append(']')
                     }
                     [void]$sb.Append(']}')
                 }
@@ -2909,6 +3463,9 @@ def _md_analyze_typography(doc: Any, text_flags: int = 0) -> tuple[float, list[f
 def _md_heading_level(size: float, body_size: float, tiers: list[float],
                       is_bold: bool, has_sym: bool, text: str, line_count: int) -> int:
     if not text or has_sym or len(text) <= 1 or len(text) > 160 or line_count > 3:
+        return 0
+    first_ch = text[:1]
+    if first_ch.islower() or first_ch in "•◦▪▫●○■□([-\"'" or _MD_TRAILING_COMMA_RE.search(text):
         return 0
     if _MD_MATH_OR_OP_RE.search(text):
         return 0
@@ -3424,7 +3981,7 @@ def _compute_tiers_from_counts(
     return body_size, tiers[:4]
 
 
-def conv_pdf_to_md_structured(src: Path, dst: Path) -> None:
+def conv_pdf_to_md_structured(src: Path, dst: Path, force_ocr: bool = False, ocr_dpi: int = 180) -> None:
     """Convert PDF to clean structured GitHub-Flavored Markdown via PyMuPDF + built-in OCR fallback."""
     fitz: Any = _import_fitz()
     doc = fitz.open(str(src))
@@ -3443,7 +4000,7 @@ def conv_pdf_to_md_structured(src: Path, dst: Path) -> None:
         n_analyze_done = min(len(doc), 60)
         total_md_steps = max(1, n_analyze_done + len(doc))
 
-        # Pass 1 for textless visual pages (zero cost on normal digital PDFs)
+        # Pass 1 for textless visual pages (zero cost on normal digital PDFs unless force_ocr=True)
         with _PdfOcrSession() as ocr_sess:
             for page_idx, page in enumerate(doc):
                 blocks_probe = cached_blocks.get(page_idx)
@@ -3451,20 +4008,20 @@ def conv_pdf_to_md_structured(src: Path, dst: Path) -> None:
                     pdict_p = page.get_text("dict", flags=text_flags) if text_flags else page.get_text("dict")
                     blocks_probe = [b for b in pdict_p.get("blocks", ()) if b.get("type") == 0]
                     cached_blocks[page_idx] = blocks_probe
-                if _md_blocks_have_text(blocks_probe):
+                if not force_ocr and _md_blocks_have_text(blocks_probe):
                     continue
                 try:
                     p_drawings = page.get_drawings()
                 except Exception:
                     p_drawings = []
-                if not _pdf_page_has_visual_content(page, drawings=p_drawings):
+                if not force_ocr and not _pdf_page_has_visual_content(page, drawings=p_drawings):
                     continue
                 _report_subprogress(
                     n_analyze_done + min(page_idx + 1, max(1, len(doc) - 1)),
                     total_md_steps,
                     f"OCR page {page_idx + 1} of {len(doc)}",
                 )
-                ocr_lines = ocr_sess.ocr_page(page)
+                ocr_lines = ocr_sess.ocr_page(page, target_dpi=ocr_dpi)
                 if not ocr_lines:
                     continue
                 pw_p, ph_p = float(page.rect.width), float(page.rect.height)
@@ -4164,26 +4721,88 @@ def conv_pdf_to_pptx(src: Path, dst: Path) -> None:
         pdf.close()
 
 
+def _clean_xml_text(s: str) -> str:
+    if not s:
+        return ""
+    return s.translate(_PDF_PUA_MAP).translate(_XML_CTRL_STRIP_TRANS)
+
+
+def _safe_docx_run_size_pt(srun: Any) -> Optional[float]:
+    """Read run font size in points safely, even when third-party DOCX writers store floats like '43.92'."""
+    try:
+        sz = srun.font.size
+        if sz is not None:
+            return float(sz.pt)
+    except (ValueError, TypeError, AttributeError):
+        pass
+    try:
+        rpr = getattr(getattr(srun, "_r", None), "rPr", None)
+        if rpr is not None:
+            sz_el = rpr.find(f"{{{_W_NS}}}sz")
+            if sz_el is not None:
+                raw_v = sz_el.get(f"{{{_W_NS}}}val") or sz_el.get("val")
+                if raw_v:
+                    return float(raw_v) / 2.0
+    except Exception:
+        pass
+    return None
+
+
+def _collect_docx_part_images(part_elem: Any, related_parts: dict[str, Any], seen_digests: set[bytes]) -> list[bytes]:
+    """Extract unique embedded image blobs from any DOCX XML container (header, footer, or table)."""
+    out: list[bytes] = []
+    if part_elem is None or not related_parts:
+        return out
+    _, rids = _scan_docx_paragraph(part_elem, check_break=False)
+    for rid in rids:
+        part = related_parts.get(rid)
+        blob = getattr(part, "blob", None) if part is not None else None
+        if isinstance(blob, (bytes, bytearray)) and blob:
+            b = bytes(blob)
+            dig = hashlib.sha256(b).digest()
+            if dig not in seen_digests:
+                seen_digests.add(dig)
+                out.append(b)
+    return out
+
+
+def _collect_docx_header_images(doc: Any, seen_digests: set[bytes]) -> list[bytes]:
+    """Collect logos/images embedded in DOCX section headers so PDF/PPTX exports preserve them."""
+    blobs: list[bytes] = []
+    for sec in getattr(doc, "sections", ()) or ():
+        for hdr_attr in ("header", "first_page_header"):
+            try:
+                hdr = getattr(sec, hdr_attr, None)
+                if hdr is None or getattr(hdr, "is_linked_to_previous", False):
+                    continue
+                h_rel = getattr(getattr(hdr, "part", None), "related_parts", {}) or {}
+                blobs.extend(_collect_docx_part_images(getattr(hdr, "_element", None), h_rel, seen_digests))
+            except Exception:
+                continue
+    return blobs
+
+
 def _copy_docx_runs_to_pptx_para(src_p: Any, dst_p: Any, Pt: Any, RGBColor: Any, base_pt: float) -> None:
     """Copy run text and basic inline formatting from a python-docx paragraph to pptx."""
     if not getattr(src_p, "runs", None):
         r = dst_p.add_run()
-        r.text = src_p.text
+        r.text = _clean_xml_text(src_p.text)
         r.font.size = Pt(base_pt)
         return
     for srun in src_p.runs:
         if not srun.text:
             continue
         trun = dst_p.add_run()
-        trun.text = srun.text
+        trun.text = _clean_xml_text(srun.text)
         if srun.bold is not None:
             trun.font.bold = bool(srun.bold)
         if srun.italic is not None:
             trun.font.italic = bool(srun.italic)
         if srun.underline is not None:
             trun.font.underline = bool(srun.underline)
-        if srun.font.size is not None:
-            trun.font.size = Pt(max(8.0, min(48.0, float(srun.font.size.pt))))
+        sz_pt = _safe_docx_run_size_pt(srun)
+        if sz_pt is not None:
+            trun.font.size = Pt(max(8.0, min(48.0, sz_pt)))
         else:
             trun.font.size = Pt(base_pt)
         rgb = getattr(getattr(srun.font, "color", None), "rgb", None)
@@ -4195,7 +4814,7 @@ def _copy_docx_runs_to_pptx_para(src_p: Any, dst_p: Any, Pt: Any, RGBColor: Any,
                 pass
     if not dst_p.runs and src_p.text.strip():
         r = dst_p.add_run()
-        r.text = src_p.text
+        r.text = _clean_xml_text(src_p.text)
         r.font.size = Pt(base_pt)
 
 
@@ -4294,6 +4913,25 @@ def conv_docx_to_pptx(src: Path, dst: Path) -> None:
         return current_tf
 
     related_parts = getattr(doc.part, "related_parts", {}) or {}
+    seen_img_digests: set[bytes] = set()
+    # Preserve logos/images embedded in DOCX headers on the opening slide
+    for h_blob in _collect_docx_header_images(doc, seen_img_digests)[:4]:
+        stream = _normalize_image_stream(h_blob)
+        if stream is None:
+            continue
+        slide_target = current_slide if current_slide is not None else _new_slide()
+        try:
+            pic = slide_target.shapes.add_picture(stream, Inches(MARGIN_X), Inches(y_cursor), height=Inches(1.1))
+            if pic.width > Inches(BODY_W):
+                ratio = float(Inches(BODY_W)) / float(pic.width)
+                pic.width = Inches(BODY_W)
+                pic.height = int(float(pic.height) * ratio)
+            y_cursor += (float(pic.height) / _PPTX_EMU_PER_IN) + 0.15
+            current_tf = None
+            slide_has_content = True
+        except Exception:
+            pass
+
     children = list(doc.element.body)
     total_body_nodes = max(1, len(children))
     idx = 0
@@ -4447,7 +5085,7 @@ def conv_docx_to_pptx(src: Path, dst: Path) -> None:
                 for r_idx, row_vals in enumerate(sub_rows):
                     for c_idx in range(min(ncols, len(row_vals))):
                         cell = ptbl.cell(r_idx, c_idx)
-                        cell.text = row_vals[c_idx].strip()
+                        cell.text = _clean_xml_text(row_vals[c_idx].strip())
                         for p in cell.text_frame.paragraphs:
                             for rr in p.runs:
                                 rr.font.size = Pt(12)
@@ -4456,6 +5094,27 @@ def conv_docx_to_pptx(src: Path, dst: Path) -> None:
                 y_cursor += est_h + 0.22
                 current_tf = None
                 slide_has_content = True
+            # Also extract any images embedded inside table cells (e.g. header/signature logos in Arabic forms)
+            for t_blob in _collect_docx_part_images(child, related_parts, seen_img_digests)[:4]:
+                stream = _normalize_image_stream(t_blob)
+                if stream is None:
+                    continue
+                if current_slide is None or (y_cursor > BODY_BOTTOM - 1.5 and slide_has_content):
+                    cont = f"{current_title} (cont.)" if current_title and not current_title.endswith("(cont.)") else current_title
+                    slide_target = _new_slide(cont)
+                else:
+                    slide_target = current_slide
+                try:
+                    pic = slide_target.shapes.add_picture(stream, Inches(MARGIN_X), Inches(y_cursor), height=Inches(min(2.2, max(1.0, BODY_BOTTOM - y_cursor))))
+                    if pic.width > Inches(BODY_W):
+                        ratio = float(Inches(BODY_W)) / float(pic.width)
+                        pic.width = Inches(BODY_W)
+                        pic.height = int(float(pic.height) * ratio)
+                    y_cursor += (float(pic.height) / _PPTX_EMU_PER_IN) + 0.18
+                    current_tf = None
+                    slide_has_content = True
+                except Exception:
+                    pass
 
     if len(prs.slides) == 0:
         _new_slide(src.stem)
@@ -4504,7 +5163,7 @@ def conv_pptx_to_docx(src: Path, dst: Path) -> None:
 
         title_text = ""
         if title_shape is not None and getattr(title_shape, "has_text_frame", False):
-            title_text = title_shape.text_frame.text.strip()
+            title_text = _clean_xml_text(title_shape.text_frame.text.strip())
         if title_text:
             doc.add_heading(title_text, level=1)
         else:
@@ -4527,7 +5186,7 @@ def conv_pptx_to_docx(src: Path, dst: Path) -> None:
                     if nrows * ncols <= 400:
                         for r_idx, row in enumerate(stbl.rows):
                             for c_idx in range(min(ncols, len(row.cells))):
-                                txt = row.cells[c_idx].text.strip()
+                                txt = _clean_xml_text(row.cells[c_idx].text.strip())
                                 dcell = dtbl.cell(r_idx, c_idx)
                                 dcell.text = ""
                                 dp = dcell.paragraphs[0]
@@ -4546,7 +5205,7 @@ def conv_pptx_to_docx(src: Path, dst: Path) -> None:
                         for r_idx, (row, tr_el) in enumerate(zip(stbl.rows, xml_trs)):
                             xml_tcs = tr_el.findall(w_tc)
                             for c_idx in range(min(ncols, len(row.cells), len(xml_tcs))):
-                                txt = row.cells[c_idx].text.strip()
+                                txt = _clean_xml_text(row.cells[c_idx].text.strip())
                                 if not txt:
                                     continue
                                 p_el = xml_tcs[c_idx].find(w_p)
@@ -4581,7 +5240,7 @@ def conv_pptx_to_docx(src: Path, dst: Path) -> None:
 
             if getattr(sh, "has_text_frame", False):
                 for p in sh.text_frame.paragraphs:
-                    ptext = p.text.strip()
+                    ptext = _clean_xml_text(p.text.strip())
                     if not ptext:
                         continue
                     lvl = int(getattr(p, "level", 0) or 0)
@@ -4594,9 +5253,10 @@ def conv_pptx_to_docx(src: Path, dst: Path) -> None:
                         dp.paragraph_format.left_indent = Inches(0.25 * lvl)
                     if p.runs:
                         for pr in p.runs:
-                            if not pr.text:
+                            rtxt = _clean_xml_text(pr.text)
+                            if not rtxt:
                                 continue
-                            dr = dp.add_run(pr.text)
+                            dr = dp.add_run(rtxt)
                             if pr.font.bold is not None:
                                 dr.bold = bool(pr.font.bold)
                             if pr.font.italic is not None:
@@ -4615,7 +5275,7 @@ def conv_pptx_to_docx(src: Path, dst: Path) -> None:
 
         try:
             if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-                notes = slide.notes_slide.notes_text_frame.text.strip()
+                notes = _clean_xml_text(slide.notes_slide.notes_text_frame.text.strip())
                 if notes:
                     np = doc.add_paragraph()
                     nr = np.add_run(f"Notes: {notes}")
@@ -4768,6 +5428,33 @@ def _pptx_extract_para_runs(
     return raw_runs
 
 
+_PDF_WIN_FONT_ARCHIVE: Any = None
+_PDF_WIN_FONT_CSS: Optional[str] = None
+
+
+def _get_pdf_unicode_font_env(fitz: Any) -> tuple[str, Any, str]:
+    """Return ``(css, archive, font_family)`` using a real Windows Unicode/Arabic TTF when available."""
+    global _PDF_WIN_FONT_ARCHIVE, _PDF_WIN_FONT_CSS
+    if _PDF_WIN_FONT_CSS is not None:
+        return _PDF_WIN_FONT_CSS, _PDF_WIN_FONT_ARCHIVE, ("csuni, sans-serif" if _PDF_WIN_FONT_CSS else "sans-serif")
+    if IS_WINDOWS:
+        font_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        for reg_name, bold_name in (("arial.ttf", "arialbd.ttf"), ("tahoma.ttf", "tahomabd.ttf"), ("segoeui.ttf", "segoeuib.ttf")):
+            if (font_dir / reg_name).exists():
+                try:
+                    _PDF_WIN_FONT_ARCHIVE = fitz.Archive(str(font_dir))
+                    rules = [f"@font-face {{ font-family: csuni; font-weight: normal; src: url({reg_name}); }}"]
+                    if (font_dir / bold_name).exists():
+                        rules.append(f"@font-face {{ font-family: csuni; font-weight: bold; src: url({bold_name}); }}")
+                    _PDF_WIN_FONT_CSS = "\n".join(rules)
+                    return _PDF_WIN_FONT_CSS, _PDF_WIN_FONT_ARCHIVE, "csuni, sans-serif"
+                except Exception:
+                    pass
+    _PDF_WIN_FONT_CSS = ""
+    _PDF_WIN_FONT_ARCHIVE = None
+    return "", None, "sans-serif"
+
+
 def _pdf_fit_text_block(
     page: Any,
     probe_state: dict[str, Any],
@@ -4779,20 +5466,35 @@ def _pdf_fit_text_block(
     fitz: Any,
 ) -> float:
     """Render styled runs inside draw_box (never dropping text on overflow or non-Latin glyphs)."""
+    # Strip embedded NUL/control bytes so output PDF text never contains \x00 corruption
+    clean_runs = [(_clean_xml_text(r[0]), r[1], r[2], r[3], r[4]) for r in runs]
+    runs = [r for r in clean_runs if r[0]]
     full_txt = "".join(r[0] for r in runs)
     if not full_txt.strip():
         return 0.0
+    # Guard degenerate / inverted / off-slide rectangles so PyMuPDF never throws ValueError
+    coords = (draw_box.x0, draw_box.y0, draw_box.x1, draw_box.y1)
+    if not all(math.isfinite(c) for c in coords) or draw_box.width < 2.0 or draw_box.height < 2.0:
+        sw = float(probe_state.get("sw", 720.0))
+        sh = float(probe_state.get("sh", 405.0))
+        x0 = max(2.0, min(sw - 20.0, float(draw_box.x0) if math.isfinite(draw_box.x0) else 2.0))
+        y0 = max(2.0, min(sh - 14.0, float(draw_box.y0) if math.isfinite(draw_box.y0) else 2.0))
+        draw_box = fitz.Rect(x0, y0, min(sw - 2.0, max(x0 + 24.0, x0 + abs(float(draw_box.width or 24.0)))), min(sh - 2.0, max(y0 + 12.0, y0 + abs(float(draw_box.height or 12.0)))))
+    ecoords = (expanded_box.x0, expanded_box.y0, expanded_box.x1, expanded_box.y1)
+    if not all(math.isfinite(c) for c in ecoords) or expanded_box.width < 2.0 or expanded_box.height < 2.0:
+        expanded_box = draw_box
 
-    needs_unicode = any(ord(ch) > 0xFF for ch in full_txt)
+    needs_unicode = any(ord(ch) > 0x7F for ch in full_txt)
     distinct_styles = {(r[2], r[3], r[4], round(r[1], 1)) for r in runs}
     if (needs_unicode or len(distinct_styles) > 1) and hasattr(page, "insert_htmlbox"):
+        f_css, f_arch, f_fam = _get_pdf_unicode_font_env(fitz) if needs_unicode else ("", None, "sans-serif")
         spans_html: list[str] = []
         for rtxt, rfs, rb, ri, rcol in runs:
             rr, gg, bb = _rgb01_to_bytes(rcol)
             style_bits = [
                 f"font-size:{rfs:.1f}pt",
                 f"color:rgb({rr},{gg},{bb})",
-                "font-family:sans-serif",
+                f"font-family:{f_fam}",
             ]
             if rb:
                 style_bits.append("font-weight:bold")
@@ -4806,9 +5508,14 @@ def _pdf_fit_text_block(
             + "</p>"
         )
         try:
-            spare, _scale = page.insert_htmlbox(draw_box, html_str, scale_low=0.35)
+            kw_h: dict[str, Any] = {"scale_low": 0.35}
+            if f_css and f_arch is not None:
+                kw_h["css"] = f_css
+                kw_h["archive"] = f_arch
+            spare, _scale = page.insert_htmlbox(draw_box, html_str, **kw_h)
             if spare < 0:
-                spare, _scale = page.insert_htmlbox(expanded_box, html_str, scale_low=0.25)
+                kw_h["scale_low"] = 0.25
+                spare, _scale = page.insert_htmlbox(expanded_box, html_str, **kw_h)
                 base_h = max(expanded_box.height, 12.0)
                 return max(runs[0][1] * 1.25, min(draw_box.height, base_h - max(0.0, float(spare))))
             return max(runs[0][1] * 1.15, float(draw_box.height) - max(0.0, float(spare)))
@@ -5456,11 +6163,55 @@ def conv_via_pptx_to_docx(src: Path, dst: Path) -> None:
         conv_pptx_to_docx(tmp_pptx, dst)
 
 
+def _docx_pdf_draw_text(
+    page: Any,
+    box: Any,
+    text: str,
+    fs: float,
+    bold: bool,
+    fitz: Any,
+    color: tuple[float, float, float] = (0.08, 0.09, 0.12),
+) -> float:
+    """Render DOCX text into a PDF box with full Unicode/Arabic/RTL support via PyMuPDF insert_htmlbox."""
+    clean = _clean_xml_text(text)
+    if not clean.strip():
+        return 0.0
+    if box.width < 2.0 or box.height < 2.0:
+        return 0.0
+    has_non_ascii = any(ord(ch) > 0x7F for ch in clean)
+    if has_non_ascii and hasattr(page, "insert_htmlbox"):
+        f_css, f_arch, f_fam = _get_pdf_unicode_font_env(fitz)
+        has_ar = bool(re.search(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]", clean))
+        direction = "rtl" if has_ar else "auto"
+        align = "right" if has_ar else "left"
+        weight = "bold" if bold else "normal"
+        rr, gg, bb = _rgb01_to_bytes(color)
+        esc = _html_mod.escape(clean).replace("\n", "<br/>")
+        html_str = (
+            f'<p dir="{direction}" style="margin:0;padding:0;font-family:{f_fam};'
+            f'font-size:{fs:.1f}pt;font-weight:{weight};line-height:1.28;text-align:{align};'
+            f'color:rgb({rr},{gg},{bb});">{esc}</p>'
+        )
+        try:
+            kw_h: dict[str, Any] = {"scale_low": 0.5}
+            if f_css and f_arch is not None:
+                kw_h["css"] = f_css
+                kw_h["archive"] = f_arch
+            spare, _scale = page.insert_htmlbox(box, html_str, **kw_h)
+            used = float(box.height) - max(0.0, float(spare))
+            return max(fs * 1.32, used)
+        except Exception:
+            pass
+    fname = "hebo" if bold else "helv"
+    page.insert_textbox(box, clean, fontsize=fs, fontname=fname, color=color)
+    lines_est = max(1, int((len(clean) * fs * 0.52) // max(20.0, float(box.width))) + clean.count("\n") + 1)
+    return lines_est * fs * 1.32
+
+
 def conv_docx_to_pdf(src: Path, dst: Path) -> None:
-    """Pure-Python DOCX -> PDF fallback via python-docx + PyMuPDF."""
+    """Pure-Python DOCX -> PDF fallback via python-docx + PyMuPDF (with Unicode/Arabic + header/table images)."""
     docx_mod: Any = importlib.import_module("docx")
     docx_para_mod: Any = importlib.import_module("docx.text.paragraph")
-    docx_tbl_mod: Any = importlib.import_module("docx.table")
     fitz: Any = _import_fitz()
 
     doc = docx_mod.Document(str(src))
@@ -5480,6 +6231,27 @@ def conv_docx_to_pdf(src: Path, dst: Path) -> None:
 
     try:
         xref_by_rid: dict[str, Optional[int]] = {}
+        seen_img_digests: set[bytes] = set()
+        related_parts = getattr(doc.part, "related_parts", {}) or {}
+
+        def _embed_blob(blob: bytes, max_h: float = 140.0) -> None:
+            nonlocal y
+            norm_pair = _normalize_image_bytes(blob)
+            if norm_pair is None:
+                return
+            if y + max_h > BOTTOM_Y and y > MARGIN_Y + 4.0:
+                _next_page()
+            rect = fitz.Rect(MARGIN_X, y, MARGIN_X + min(BODY_W, 340.0), min(BOTTOM_Y, y + max_h))
+            try:
+                page.insert_image(rect, stream=norm_pair[0])
+                y += min(max_h, rect.height) + 8.0
+            except Exception:
+                pass
+
+        # Preserve logos/images embedded in DOCX headers at the top of page 1
+        for h_blob in _collect_docx_header_images(doc, seen_img_digests)[:4]:
+            _embed_blob(h_blob, max_h=84.0)
+
         body_children = list(doc.element.body)
         total_nodes = max(1, len(body_children))
         for b_idx, child in enumerate(body_children, 1):
@@ -5493,26 +6265,26 @@ def conv_docx_to_pdf(src: Path, dst: Path) -> None:
                 if (p_break or xml_break) and y > MARGIN_Y + 4.0:
                     _next_page()
 
-                text = para.text.strip()
+                text = _clean_xml_text(para.text.strip())
                 style_name = (getattr(para.style, "name", "") or "").lower()
                 if text:
                     if style_name == "title":
-                        fs, fname, sp_after = 20.0, "hebo", 10.0
+                        fs, is_bold, sp_after = 20.0, True, 10.0
                     elif style_name.startswith("heading 1"):
-                        fs, fname, sp_after = 16.0, "hebo", 8.0
+                        fs, is_bold, sp_after = 16.0, True, 8.0
                     elif style_name.startswith("heading"):
-                        fs, fname, sp_after = 13.0, "hebo", 6.0
+                        fs, is_bold, sp_after = 13.0, True, 6.0
                     else:
-                        fs, fname, sp_after = 11.0, "helv", 5.0
+                        fs, is_bold, sp_after = 11.0, False, 5.0
                     if style_name.startswith("list") and not text.startswith(("•", "-", "*")):
                         text = f"• {text}"
-                    lines_est = max(1, int((len(text) * fs * 0.52) // BODY_W) + text.count("\n") + 1)
-                    needed = lines_est * fs * 1.32 + sp_after
+                    lines_est = max(1, int((len(text) * fs * 0.56) // BODY_W) + text.count("\n") + 1)
+                    needed = lines_est * fs * 1.38 + sp_after
                     if y + needed > BOTTOM_Y and y > MARGIN_Y + 4.0:
                         _next_page()
                     box = fitz.Rect(MARGIN_X, y, MARGIN_X + BODY_W, BOTTOM_Y)
-                    page.insert_textbox(box, text, fontsize=fs, fontname=fname, color=(0.08, 0.09, 0.12))
-                    y += needed
+                    used_h = _docx_pdf_draw_text(page, box, text, fs, is_bold, fitz)
+                    y += max(fs * 1.3, used_h) + sp_after
 
                 for rid in rids:
                     rid_s = str(rid)
@@ -5529,11 +6301,12 @@ def conv_docx_to_pdf(src: Path, dst: Path) -> None:
                             except Exception:
                                 pass
                         continue
-                    part = doc.part.related_parts.get(rid_s)
+                    part = related_parts.get(rid_s)
                     blob = getattr(part, "blob", None)
                     if not isinstance(blob, (bytes, bytearray)) or not blob:
                         xref_by_rid[rid_s] = None
                         continue
+                    seen_img_digests.add(hashlib.sha256(bytes(blob)).digest())
                     norm_pair = _normalize_image_bytes(bytes(blob))
                     if norm_pair is None:
                         xref_by_rid[rid_s] = None
@@ -5552,37 +6325,40 @@ def conv_docx_to_pdf(src: Path, dst: Path) -> None:
                 rows_txt = _iter_docx_table_rows_text(child)
                 nrows = len(rows_txt)
                 ncols = max((len(r) for r in rows_txt), default=0)
-                if nrows == 0 or ncols == 0:
-                    continue
-                cw = BODY_W / ncols
-                rh = 22.0
-                if y + rh * min(nrows, 2) > BOTTOM_Y and y > MARGIN_Y + 4.0:
-                    _next_page()
-                for r_idx, row_vals in enumerate(rows_txt):
-                    if y + rh > BOTTOM_Y:
-                        _next_page()
-                    for c_idx in range(ncols):
-                        crect = fitz.Rect(MARGIN_X + c_idx * cw, y, MARGIN_X + (c_idx + 1) * cw, y + rh)
-                        page.draw_rect(
-                            crect,
-                            color=(0.72, 0.76, 0.82),
-                            width=0.6,
-                            fill=(0.94, 0.96, 0.98) if r_idx == 0 else None,
+                if nrows > 0 and ncols > 0:
+                    cw = BODY_W / ncols
+                    for r_idx, row_vals in enumerate(rows_txt):
+                        max_lines = max(
+                            (max(1, int((len(c) * 9.5 * 0.58) // max(18.0, cw - 6.0)) + c.count("\n") + 1)
+                             for c in row_vals),
+                            default=1,
                         )
-                        ctext = row_vals[c_idx].strip() if c_idx < len(row_vals) else ""
-                        if ctext:
-                            inner = fitz.Rect(crect.x0 + 3, crect.y0 + 2, crect.x1 - 3, crect.y1 - 2)
-                            page.insert_textbox(
-                                inner,
-                                ctext,
-                                fontsize=9.5,
-                                fontname="hebo" if r_idx == 0 else "helv",
-                                color=(0.08, 0.09, 0.12),
+                        rh = max(22.0, min(140.0, max_lines * 13.5 + 6.0))
+                        if y + rh > BOTTOM_Y and y > MARGIN_Y + 4.0:
+                            _next_page()
+                        for c_idx in range(ncols):
+                            crect = fitz.Rect(MARGIN_X + c_idx * cw, y, MARGIN_X + (c_idx + 1) * cw, y + rh)
+                            page.draw_rect(
+                                crect,
+                                color=(0.72, 0.76, 0.82),
+                                width=0.6,
+                                fill=(0.94, 0.96, 0.98) if r_idx == 0 else None,
                             )
-                    y += rh
-                y += 8.0
+                            ctext = _clean_xml_text(row_vals[c_idx].strip()) if c_idx < len(row_vals) else ""
+                            if ctext:
+                                inner = fitz.Rect(crect.x0 + 3, crect.y0 + 2, crect.x1 - 3, crect.y1 - 2)
+                                _docx_pdf_draw_text(page, inner, ctext, 9.5, r_idx == 0, fitz)
+                        y += rh
+                    y += 8.0
+                # Also embed any images living inside table cells
+                for t_blob in _collect_docx_part_images(child, related_parts, seen_img_digests)[:4]:
+                    _embed_blob(t_blob, max_h=120.0)
 
-        pdf.save(str(dst), deflate=True, garbage=1)
+        try:
+            pdf.subset_fonts()
+        except Exception:
+            pass
+        pdf.save(str(dst), deflate=True, garbage=2)
     finally:
         pdf.close()
 
@@ -5927,7 +6703,7 @@ def _routes_for(src_ext: str, dst_ext: str) -> list[Route]:
         add("libreoffice", conv_libreoffice, 30)
     elif s in TEXT_EXTS and d in TEXT_EXTS:
         add("text-passthru", conv_text_generic, 100)
-        if s in OFFICE_DOC_IN and d in ("html", "txt"):
+        if s in (OFFICE_DOC_IN - {"txt", "md", "markdown", "csv", "tsv", "log"}) and d in ("html", "txt"):
             if _has_office():
                 add("office-com", conv_office_com, 60)
             add("libreoffice", conv_libreoffice, 40)
@@ -6179,117 +6955,277 @@ class ConversionEngine:
                 sess.update(ok=False, final_error=res.error, attempts=[])
                 debuglog.finalize(sess, res)
             return res
+        from . import quality_gate
+        use_review = quality_gate.review_enabled()
         t0 = time.perf_counter()
         err = ""
         attempts: Optional[list[dict]] = [] if sess is not None else None
+        heal_events: list[str] = []
         mkdir_done = False
-        with self._mem_gate.acquire(src_size):
-            for r in routes:
-                ta = time.perf_counter()
-                stage_file: Optional[Path] = None
+        remaining_routes = list(routes)
+        # (score, stage_path, backend_name, review_report, att_ms)
+        best_cand: Optional[tuple[float, Path, str, Any, float]] = None
+        last_review: Any = None
+        src_ext_norm = src.suffix.lstrip(".").lower()
+        dst_ext_norm = dst_ext.lstrip(".").lower()
+
+        def _publish_stage(stage_p: Optional[Path]) -> None:
+            if stage_p is not None and stage_p.exists():
                 try:
-                    if not mkdir_done:
-                        base.parent.mkdir(parents=True, exist_ok=True)
-                        mkdir_done = True
-                    if (
-                        pages_mode
-                        and r.name == "pages-to-images"
-                        and sel is not None
-                        and src.suffix.lstrip(".").lower() not in ("pdf", "xps", "epub")
-                    ):
-                        pdf_candidates = _routes_for(src.suffix, "pdf")
-                        pdf_ml_vec = sel.extract_features(src, ".pdf", src_size=src_size) if sel_feat else None
-                        ranked_pdf = (
-                            sel.rank(src, ".pdf", pdf_candidates, features=pdf_ml_vec, src_size=src_size)
-                            if sel_feat else sel.rank(src, ".pdf", pdf_candidates)
-                        )
-                        def _record_pdf_sub(bname: str, sub_ms: float, sub_ok: bool) -> None:
-                            if sel_feat:
-                                sel.record(src, ".pdf", bname, sub_ms, sub_ok,
-                                           features=pdf_ml_vec, src_size=src_size)
-                            else:
-                                sel.record(src, ".pdf", bname, sub_ms, sub_ok)
-                        conv_pages_to_image_folder(
-                            src,
-                            base,
-                            dst_ext.lstrip(".").lower(),
-                            pdf_routes=ranked_pdf,
-                            on_pdf_attempt=_record_pdf_sub,
-                        )
-                    elif pages_mode:
-                        r.fn(src, base)
-                    else:
-                        # Stage to a hidden same-volume .tmp file and atomically replace base on completion
-                        stage_cand = base.parent / f".~clickshift-{uuid.uuid4().hex[:10]}{base.suffix}"
-                        stage_file = stage_cand
-                        r.fn(src, stage_cand)
-                        if stage_cand.exists():
-                            try:
-                                os.replace(str(stage_cand), str(base))
-                            except OSError:
-                                shutil.move(str(stage_cand), str(base))
-                            stage_file = None
-                    now = time.perf_counter()
-                    ms = (now - t0) * 1000
-                    att_ms = (now - ta) * 1000
-                    if attempts is not None:
-                        attempts.append({"backend": r.name, "ok": True, "ms": att_ms,
-                                         "error": "", "traceback": ""})
-                    if sel is not None:
-                        if sel_feat:
-                            sel.record(src, dst_ext, r.name, att_ms, True,
-                                       features=ml_vec, src_size=src_size)
+                    os.replace(str(stage_p), str(base))
+                except OSError:
+                    shutil.move(str(stage_p), str(base))
+
+        def _record_sel(
+            bname: str,
+            a_ms: float,
+            ok_flag: bool,
+            quality_score: Optional[float] = None,
+            defects: Optional[Sequence[str]] = None,
+        ) -> None:
+            if sel is None:
+                return
+            if getattr(sel, "supports_quality_feedback", False):
+                sel.record(
+                    src, dst_ext, bname, a_ms, ok_flag,
+                    features=ml_vec, src_size=src_size,
+                    quality_score=quality_score, defects=defects,
+                )
+            elif sel_feat:
+                sel.record(src, dst_ext, bname, a_ms, ok_flag, features=ml_vec, src_size=src_size)
+            else:
+                sel.record(src, dst_ext, bname, a_ms, ok_flag)
+
+        with self._mem_gate.acquire(src_size):
+            try:
+                while remaining_routes:
+                    r = remaining_routes.pop(0)
+                    ta = time.perf_counter()
+                    stage_file: Optional[Path] = None
+                    try:
+                        if not mkdir_done:
+                            base.parent.mkdir(parents=True, exist_ok=True)
+                            mkdir_done = True
+                        if (
+                            pages_mode
+                            and r.name == "pages-to-images"
+                            and sel is not None
+                            and src_ext_norm not in ("pdf", "xps", "epub")
+                        ):
+                            pdf_candidates = _routes_for(src.suffix, "pdf")
+                            pdf_ml_vec = sel.extract_features(src, ".pdf", src_size=src_size) if sel_feat else None
+                            ranked_pdf = (
+                                sel.rank(src, ".pdf", pdf_candidates, features=pdf_ml_vec, src_size=src_size)
+                                if sel_feat else sel.rank(src, ".pdf", pdf_candidates)
+                            )
+                            def _record_pdf_sub(bname: str, sub_ms: float, sub_ok: bool) -> None:
+                                if sel_feat:
+                                    sel.record(src, ".pdf", bname, sub_ms, sub_ok,
+                                               features=pdf_ml_vec, src_size=src_size)
+                                else:
+                                    sel.record(src, ".pdf", bname, sub_ms, sub_ok)
+                            conv_pages_to_image_folder(
+                                src,
+                                base,
+                                dst_ext_norm,
+                                pdf_routes=ranked_pdf,
+                                on_pdf_attempt=_record_pdf_sub,
+                            )
+                        elif pages_mode:
+                            r.fn(src, base)
                         else:
-                            sel.record(src, dst_ext, r.name, att_ms, True)
-                    if pages_mode:
-                        out_bytes = _dir_size(base) if base.is_dir() else 0
-                    else:
-                        try:
-                            out_bytes = base.stat().st_size
-                        except OSError:
-                            out_bytes = 0
-                    res = ConversionResult(str(src), str(base), r.name, ms, True,
-                                           bytes_in=src_size, bytes_out=out_bytes)
+                            stage_cand = base.parent / f".~clickshift-{uuid.uuid4().hex[:10]}{base.suffix}"
+                            stage_file = stage_cand
+                            r.fn(src, stage_cand)
+
+                        review_obj: Any = None
+                        if use_review:
+                            target_check = base if pages_mode else (stage_file if stage_file is not None else base)
+                            review_obj = quality_gate.review_conversion(
+                                src, target_check, src_ext_norm, dst_ext_norm,
+                                backend=r.name, pages_mode=pages_mode,
+                            )
+                            last_review = review_obj
+                            if not review_obj.approved:
+                                heal_events.append(f"Attempt [{r.name}] rejected: {review_obj.summary()}")
+                                # Self-healing Pass A: targeted in-place / parameter repair before switching backend
+                                healed_ok = False
+                                if not pages_mode and stage_file is not None and stage_file.exists():
+                                    if dst_ext_norm in ("md", "markdown") and quality_gate.heal_markdown_file(stage_file, review_obj.defects):
+                                        rev_after = quality_gate.review_conversion(
+                                            src, stage_file, src_ext_norm, dst_ext_norm, backend=r.name, pages_mode=False
+                                        )
+                                        heal_events.append(f"Self-heal [markdown-repair]: {rev_after.summary()}")
+                                        review_obj = rev_after
+                                        last_review = rev_after
+                                        healed_ok = rev_after.approved
+                                    elif src_ext_norm in IMAGE_EXTS and dst_ext_norm in IMAGE_EXTS:
+                                        rep_stage = base.parent / f".~clickshift-heal-{uuid.uuid4().hex[:8]}{base.suffix}"
+                                        try:
+                                            if quality_gate.heal_image_conversion(src, rep_stage, dst_ext_norm, review_obj.defects):
+                                                rev_after = quality_gate.review_conversion(
+                                                    src, rep_stage, src_ext_norm, dst_ext_norm, backend=f"{r.name}+heal", pages_mode=False
+                                                )
+                                                heal_events.append(f"Self-heal [image-repair]: {rev_after.summary()}")
+                                                if rev_after.approved or rev_after.score > review_obj.score:
+                                                    with contextlib.suppress(OSError):
+                                                        stage_file.unlink(missing_ok=True)
+                                                    stage_file = rep_stage
+                                                    rep_stage = None  # type: ignore[assignment]
+                                                    review_obj = rev_after
+                                                    last_review = rev_after
+                                                    healed_ok = rev_after.approved
+                                        finally:
+                                            if rep_stage is not None:
+                                                with contextlib.suppress(OSError):
+                                                    rep_stage.unlink(missing_ok=True)
+                                    elif r.name == "pymupdf-md" and (set(review_obj.defect_codes) & {"EMPTY_TEXT", "OCR_GARBAGE"}):
+                                        rep_stage = base.parent / f".~clickshift-ocr-{uuid.uuid4().hex[:8]}{base.suffix}"
+                                        try:
+                                            conv_pdf_to_md_structured(src, rep_stage, force_ocr=True, ocr_dpi=240)
+                                            rev_after = quality_gate.review_conversion(
+                                                src, rep_stage, src_ext_norm, dst_ext_norm, backend="pymupdf-md+ocr240", pages_mode=False
+                                            )
+                                            heal_events.append(f"Self-heal [force-ocr-240dpi]: {rev_after.summary()}")
+                                            if rev_after.approved or rev_after.score > review_obj.score:
+                                                with contextlib.suppress(OSError):
+                                                    stage_file.unlink(missing_ok=True)
+                                                stage_file = rep_stage
+                                                rep_stage = None  # type: ignore[assignment]
+                                                review_obj = rev_after
+                                                last_review = rev_after
+                                                healed_ok = rev_after.approved
+                                        except Exception as heal_exc:
+                                            heal_events.append(f"Self-heal [force-ocr-240dpi] failed: {heal_exc}")
+                                        finally:
+                                            if rep_stage is not None:
+                                                with contextlib.suppress(OSError):
+                                                    rep_stage.unlink(missing_ok=True)
+
+                                if not healed_ok:
+                                    att_ms = (time.perf_counter() - ta) * 1000
+                                    err = f"Quality review rejected [{r.name}]: {review_obj.summary()}"
+                                    if attempts is not None:
+                                        attempts.append({
+                                            "backend": r.name, "ok": False, "ms": att_ms,
+                                            "error": err, "traceback": "",
+                                        })
+                                    _record_sel(
+                                        r.name, att_ms, False,
+                                        quality_score=review_obj.score,
+                                        defects=review_obj.defect_codes,
+                                    )
+                                    if (
+                                        not pages_mode
+                                        and not review_obj.has_fatal_defect
+                                        and stage_file is not None
+                                        and stage_file.exists()
+                                        and (best_cand is None or review_obj.score > best_cand[0])
+                                    ):
+                                        if best_cand is not None:
+                                            with contextlib.suppress(OSError):
+                                                best_cand[1].unlink(missing_ok=True)
+                                        best_cand = (review_obj.score, stage_file, r.name, review_obj, att_ms)
+                                        stage_file = None
+                                    else:
+                                        if stage_file is not None:
+                                            with contextlib.suppress(OSError):
+                                                stage_file.unlink(missing_ok=True)
+                                            stage_file = None
+                                        if pages_mode:
+                                            shutil.rmtree(base, ignore_errors=True)
+                                    # Self-healing Pass B: re-prioritize remaining routes using captured defects
+                                    remaining_routes = quality_gate.rank_remaining_routes_for_defects(
+                                        remaining_routes, review_obj.defects
+                                    )
+                                    continue
+
+                        # Approved (or review disabled) -> atomically publish stage to destination
+                        if not pages_mode and stage_file is not None:
+                            _publish_stage(stage_file)
+                            stage_file = None
+                        now = time.perf_counter()
+                        ms = (now - t0) * 1000
+                        att_ms = (now - ta) * 1000
+                        if attempts is not None:
+                            attempts.append({"backend": r.name, "ok": True, "ms": att_ms,
+                                             "error": "", "traceback": ""})
+                        _record_sel(
+                            r.name, att_ms, True,
+                            quality_score=(review_obj.score if review_obj is not None else 1.0),
+                            defects=(review_obj.defect_codes if review_obj is not None else ()),
+                        )
+                        if pages_mode:
+                            out_bytes = _dir_size(base) if base.is_dir() else 0
+                        else:
+                            try:
+                                out_bytes = base.stat().st_size
+                            except OSError:
+                                out_bytes = 0
+                        rev_dict = review_obj.as_dict() if review_obj is not None else None
+                        res = ConversionResult(str(src), str(base), r.name, ms, True,
+                                               bytes_in=src_size, bytes_out=out_bytes, review=rev_dict)
+                        if sess is not None:
+                            sess.update(ok=True, winning_backend=r.name, total_ms=ms,
+                                        attempts=attempts, out_path=str(base),
+                                        bytes_out=out_bytes, review=rev_dict,
+                                        heal_events=heal_events)
+                            debuglog.finalize(sess, res)
+                        return res
+                    except Exception as exc:  # try next backend
+                        att_ms = (time.perf_counter() - ta) * 1000
+                        if stage_file is not None:
+                            with contextlib.suppress(OSError):
+                                stage_file.unlink(missing_ok=True)
+                        if pages_mode:
+                            shutil.rmtree(base, ignore_errors=True)
+                        else:
+                            with contextlib.suppress(OSError):
+                                base.unlink(missing_ok=True)
+                        _record_sel(r.name, att_ms, False, quality_score=0.0, defects=("EXCEPTION",))
+                        err = f"{type(exc).__name__}: {exc}"
+                        if attempts is not None:
+                            tb_str = debuglog._fmt_exc(exc)
+                            attempts.append({"backend": r.name, "ok": False, "ms": att_ms,
+                                             "error": err, "traceback": tb_str})
+                        if dbg_mode != debuglog.MODE_OFF:
+                            traceback.print_exc()
+                        if src_size >= 20 * 1024 * 1024:
+                            gc.collect()
+
+                # No attempt reached full strict approval: deliver best valid non-fatal candidate if one exists
+                if best_cand is not None and best_cand[1].exists():
+                    _b_score, b_stage, b_name, b_rev, _b_ms = best_cand
+                    best_cand = None
+                    _publish_stage(b_stage)
+                    ms = (time.perf_counter() - t0) * 1000
+                    try:
+                        out_bytes = base.stat().st_size
+                    except OSError:
+                        out_bytes = 0
+                    rev_dict = b_rev.as_dict()
+                    heal_events.append(f"Delivered best valid fallback [{b_name}]: {b_rev.summary()}")
+                    res = ConversionResult(str(src), str(base), b_name, ms, True,
+                                           bytes_in=src_size, bytes_out=out_bytes, review=rev_dict)
                     if sess is not None:
-                        sess.update(ok=True, winning_backend=r.name, total_ms=ms,
+                        sess.update(ok=True, winning_backend=b_name, total_ms=ms,
                                     attempts=attempts, out_path=str(base),
-                                    bytes_out=out_bytes)
+                                    bytes_out=out_bytes, review=rev_dict,
+                                    heal_events=heal_events)
                         debuglog.finalize(sess, res)
                     return res
-                except Exception as exc:  # try next backend
-                    att_ms = (time.perf_counter() - ta) * 1000
-                    if stage_file is not None:
-                        try:
-                            stage_file.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    if pages_mode:
-                        shutil.rmtree(base, ignore_errors=True)
-                    else:
-                        try:
-                            base.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    if sel is not None:
-                        if sel_feat:
-                            sel.record(src, dst_ext, r.name, att_ms, False,
-                                       features=ml_vec, src_size=src_size)
-                        else:
-                            sel.record(src, dst_ext, r.name, att_ms, False)
-                    err = f"{type(exc).__name__}: {exc}"
-                    if attempts is not None:
-                        tb_str = debuglog._fmt_exc(exc)
-                        attempts.append({"backend": r.name, "ok": False, "ms": att_ms,
-                                         "error": err, "traceback": tb_str})
-                    if dbg_mode != debuglog.MODE_OFF:
-                        traceback.print_exc()
-                    if src_size >= 20 * 1024 * 1024:
-                        gc.collect()
+            finally:
+                if best_cand is not None:
+                    with contextlib.suppress(OSError):
+                        best_cand[1].unlink(missing_ok=True)
+
         ms = (time.perf_counter() - t0) * 1000
-        res = ConversionResult(str(src), str(base), routes[0].name, ms, False, err)
+        rev_dict = last_review.as_dict() if last_review is not None else None
+        res = ConversionResult(str(src), str(base), routes[0].name, ms, False, err, review=rev_dict)
         if sess is not None:
             sess.update(ok=False, final_error=err, attempts=attempts,
-                        total_ms=ms, out_path=str(base))
+                        total_ms=ms, out_path=str(base), review=rev_dict,
+                        heal_events=heal_events)
             debuglog.finalize(sess, res)
         return res
 
@@ -6333,23 +7269,54 @@ class ConversionEngine:
                 except Exception:
                     pass
 
+        from . import quality_gate
+        use_review = quality_gate.review_enabled()
+        stage_comb: Optional[Path] = None
         try:
             base.parent.mkdir(parents=True, exist_ok=True)
+            stage_comb = base.parent / f".~clickshift-comb-{uuid.uuid4().hex[:10]}{base.suffix}"
             with subprogress_scope(_sub_cb if step_progress is not None else None):
-                fn(paths, base)
+                fn(paths, stage_comb)
+            rev_dict: Optional[dict[str, Any]] = None
+            if use_review:
+                rev_c = quality_gate.review_conversion(
+                    paths[0], stage_comb, paths[0].suffix, ext, backend=backend_name, pages_mode=False
+                )
+                # Ensure combined document has all len(paths) pages/slides
+                dst_p = int(rev_c.metrics.get("dst_pages") or 0)
+                if ext in (".pdf", ".pptx") and dst_p > 0 and dst_p != len(paths):
+                    rev_c.defects.append(quality_gate.Defect(
+                        "MISSING_PAGES", "critical",
+                        f"Combined {len(paths)} images into {dst_p} page(s)/slide(s)",
+                        repair_hint="switch_backend",
+                        metrics={"expected_pages": len(paths), "dst_pages": dst_p},
+                    ))
+                    rev_c.approved = False
+                    rev_c.score = quality_gate._compute_score(rev_c.score, rev_c.defects)
+                rev_dict = rev_c.as_dict()
+                if not rev_c.approved and rev_c.has_fatal_defect:
+                    raise RuntimeError(f"Quality review rejected combined output: {rev_c.summary()}")
+            try:
+                os.replace(str(stage_comb), str(base))
+            except OSError:
+                shutil.move(str(stage_comb), str(base))
+            stage_comb = None
             ms = (time.perf_counter() - t0) * 1000
             try:
                 bytes_out = base.stat().st_size
             except OSError:
                 bytes_out = 0
             res = ConversionResult(str(paths[0]), str(base), backend_name, ms, True,
-                                   bytes_in=bytes_in, bytes_out=bytes_out)
+                                   bytes_in=bytes_in, bytes_out=bytes_out, review=rev_dict)
             if sess is not None:
                 sess.update(ok=True, winning_backend=backend_name, total_ms=ms,
-                            out_path=str(base), bytes_out=bytes_out)
+                            out_path=str(base), bytes_out=bytes_out, review=rev_dict)
                 debuglog.finalize(sess, res)
             return res
         except Exception as exc:
+            if stage_comb is not None:
+                with contextlib.suppress(OSError):
+                    stage_comb.unlink(missing_ok=True)
             ms = (time.perf_counter() - t0) * 1000
             err = f"{type(exc).__name__}: {exc}"
             res = ConversionResult(str(paths[0]), str(base), backend_name, ms, False, err,
@@ -6523,6 +7490,24 @@ class ConversionEngine:
                         per_ms = ((time.perf_counter() - t0) * 1000) / len(sb)
                         for idx, s, e, src_p, base, de, bytes_in, ml_vec in sb:
                             if ok_map.get(src_p) and base.exists():
+                                from . import quality_gate
+                                batch_rev: Optional[dict[str, Any]] = None
+                                if quality_gate.review_enabled():
+                                    b_rev_obj = quality_gate.review_conversion(
+                                        src_p, base, src_p.suffix, de, backend="libreoffice", pages_mode=False
+                                    )
+                                    if not b_rev_obj.approved:
+                                        with contextlib.suppress(OSError):
+                                            base.unlink(missing_ok=True)
+                                        if sel is not None:
+                                            if sel_feat:
+                                                sel.record(src_p, de, "libreoffice", per_ms, False,
+                                                           features=ml_vec, src_size=bytes_in)
+                                            else:
+                                                sel.record(src_p, de, "libreoffice", per_ms, False)
+                                        remaining.append((idx, s, e))
+                                        continue
+                                    batch_rev = b_rev_obj.as_dict()
                                 if sel is not None:
                                     if sel_feat:
                                         sel.record(src_p, de, "libreoffice", per_ms, True,
@@ -6535,7 +7520,7 @@ class ConversionEngine:
                                     out_bytes = 0
                                 res = ConversionResult(
                                     str(src_p), str(base), "libreoffice", per_ms, True,
-                                    bytes_in=bytes_in, bytes_out=out_bytes,
+                                    bytes_in=bytes_in, bytes_out=out_bytes, review=batch_rev,
                                 )
                                 if dbg_mode == debuglog.MODE_ALWAYS:
                                     sess = debuglog.new_session(src_p, de)

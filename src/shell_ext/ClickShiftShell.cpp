@@ -173,7 +173,8 @@ static bool IsValidExeFile(const std::wstring& path) {
     LPCWSTR fname = PathFindFileNameW(path.c_str());
     if (fname) {
         std::wstring lowName = ToLower(fname);
-        if (lowName == L"python.exe" || lowName == L"pythonw.exe" || lowName.rfind(L"python3", 0) == 0) {
+        if (lowName == L"python.exe" || lowName == L"pythonw.exe" || lowName.rfind(L"python3", 0) == 0 ||
+            lowName == L"clickshiftstub.exe") {
             return false;
         }
     }

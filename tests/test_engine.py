@@ -695,6 +695,14 @@ def test_convert_many_batches_libreoffice_and_falls_back(tmp_path, monkeypatch):
     batch_calls: list[list[tuple[Path, Path]]] = []
     fallback_calls: list[Path] = []
 
+    def _write_valid_pdf(dst_p: Path, label: str) -> None:
+        import pymupdf as fitz
+        d = fitz.open()
+        pg = d.new_page(width=400, height=300)
+        pg.insert_text((40, 60), label, fontsize=14)
+        d.save(str(dst_p))
+        d.close()
+
     def fake_lo_batch(pairs, dst_ext, infilter=None):
         batch_calls.append(list(pairs))
         ok_map = {}
@@ -702,13 +710,13 @@ def test_convert_many_batches_libreoffice_and_falls_back(tmp_path, monkeypatch):
             if src_p.stem == "gamma":
                 ok_map[src_p] = False
             else:
-                dst_p.write_bytes(b"%PDF-1.4\nbatch\n")
+                _write_valid_pdf(dst_p, f"doc {src_p.stem}")
                 ok_map[src_p] = True
         return ok_map, ""
 
     def fake_lo_single(src_p: Path, dst_p: Path, extra=None):
         fallback_calls.append(src_p)
-        dst_p.write_bytes(b"%PDF-1.4\nsingle\n")
+        _write_valid_pdf(dst_p, f"doc {src_p.stem}")
 
     monkeypatch.setattr(eng_mod, "_lo_convert_batch", fake_lo_batch)
     monkeypatch.setattr(eng_mod, "lo_convert", fake_lo_single)

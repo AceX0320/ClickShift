@@ -303,7 +303,10 @@ def cmd_convert(args) -> int:
 
 
 def cmd_run(args) -> int:
-    return monitor.run_daemon(headless=args.headless)
+    return monitor.run_daemon(
+        headless=args.headless,
+        startup_mode=bool(getattr(args, "startup", False)),
+    )
 
 
 class _NullPopup:
@@ -651,6 +654,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.set_defaults(fn=cmd_convert)
     r = sub.add_parser("run", help="run the always-on daemon (tray + watch folder)")
     r.add_argument("--headless", action="store_true", help="no tray icon")
+    r.add_argument("--startup", action="store_true",
+                   help="low-impact Windows logon startup mode (deferred scans/updates, below-normal priority)")
     r.set_defaults(fn=cmd_run)
     i = sub.add_parser("install", help="add to Startup apps + install right-click menu")
     i.add_argument("--quiet", action="store_true", help="suppress setup progress popup")

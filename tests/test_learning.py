@@ -102,3 +102,64 @@ def test_batch_persistence_and_history_tail_compaction(tmp_path, monkeypatch):
     assert 1 <= len(kept_lines) <= 3000
     assert kept_lines[-1].startswith("{") and kept_lines[-1].endswith("}")
 
+
+def test_gbdt_rstts_resists_single_30s_hang_and_protects_quality(tmp_path):
+    """Regression for the pptx>pdf poisoning incident:
+    A single 30s PowerPoint COM timeout must NOT permanently lock pptx>pdf onto a
+    lower-fidelity fast fallback (quality=0.45)."""
+    sel = BanditSelector(history_file=tmp_path / "h.jsonl")
+    assert sel.priors.loaded, "bundled flat-JSON GBDT priors should load with zero ML deps"
+
+    src = tmp_path / "slides.pptx"
+    src.write_bytes(b"PK\x03\x04ppt/slides/slide1.xml" + b"x" * 1024)
+    routes = [
+        Route("office-com", lambda s, d: None, 100),
+        Route("python-pptx-pymupdf-pdf", lambda s, d: None, 50),
+    ]
+
+    # Inject a single 30-second PowerPoint hang + 3 fast low-quality fallback runs
+    sel.record(src, ".pdf", "office-com", 30_000.0, False, quality_score=0.0, defects=("EXCEPTION",))
+    for _ in range(3):
+        sel.record(
+            src, ".pdf", "python-pptx-pymupdf-pdf", 250.0, False,
+            quality_score=0.45, defects=("NULL_BYTE_CORRUPTION",),
+        )
+
+    # Single timeout must NOT trip the F=2 circuit breaker AND quality floor keeps office-com #1
+    ranked, dbg = sel.rank_debug(src, ".pdf", routes)
+    assert ranked[0].name == "office-com", f"Expected office-com #1, got {dbg}"
+    assert "office-com" not in dbg["cooldown_arms"]
+
+
+def test_circuit_breaker_cooldown_and_recovery_and_defect_memory(tmp_path):
+    """Two consecutive crashes trip temporary cooldown (3 turns), then recover automatically;
+    Arabic defect memory permanently demotes the offending backend on Arabic files."""
+    sel = BanditSelector(history_file=tmp_path / "h.jsonl")
+    src_ar = tmp_path / "arabic.pdf"
+    # Embed >=12 UTF-8 Arabic 0xD8/0xD9 bytes so fast header probe tags it as Arabic
+    src_ar.write_bytes(b"%PDF-1.7\n" + "نموذج استقصاء الطالب عن التدريب العملي".encode("utf-8") * 3)
+
+    routes = [
+        Route("pdf2docx", lambda s, d: None, 95),
+        Route("office-com", lambda s, d: None, 85),
+    ]
+    # Layer 0 + defect memory must prefer office-com over pdf2docx on Arabic PDFs
+    sel.record(src_ar, ".docx", "pdf2docx", 300.0, False, quality_score=0.20, defects=("ARABIC_RTL_CORRUPT",))
+    ranked_ar = sel.rank(src_ar, ".docx", routes)
+    assert ranked_ar[0].name == "office-com"
+
+    # Two consecutive crashes on arm 'a' trip cooldown=3, then recover after 3 ranking ticks
+    r2 = [Route("arm_a", lambda s, d: None, 95), Route("arm_b", lambda s, d: None, 80)]
+    src_txt = tmp_path / "n.txt"
+    src_txt.write_text("plain ascii note", encoding="utf-8")
+    sel.record(src_txt, ".docx", "arm_a", 500.0, False, quality_score=0.0, defects=("EXCEPTION",))
+    sel.record(src_txt, ".docx", "arm_a", 500.0, False, quality_score=0.0, defects=("EXCEPTION",))
+    ranked_cd, dbg_cd = sel.rank_debug(src_txt, ".docx", r2)
+    assert "arm_a" in dbg_cd["cooldown_arms"]
+    assert ranked_cd[0].name == "arm_b"
+    # Exhaust remaining 2 cooldown ticks -> arm_a is eligible again
+    sel.rank(src_txt, ".docx", r2)
+    sel.rank(src_txt, ".docx", r2)
+    _, dbg_rec = sel.rank_debug(src_txt, ".docx", r2)
+    assert "arm_a" not in dbg_rec["cooldown_arms"]
+

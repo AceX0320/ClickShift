@@ -1,8 +1,8 @@
-name: cloud learnings merge (every 6 h)
+name: cloud learnings merge (manual legacy gist)
 
 on:
-  schedule:
-    - cron: "0 */6 * * *"
+  # Disabled 6-hour cron schedule: ClickShift migrated from GitHub Gist to
+  # Cloudflare Workers in v1.0.25, so scheduled runs were no-ops (4x/day).
   workflow_dispatch:
 
 permissions:
