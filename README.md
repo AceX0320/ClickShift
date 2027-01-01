@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Fast, local, self-healing document and image converter for Windows.</strong><br>
-  One executable. Native right-click menu. Built-in quality verification and adaptive ML routing.
+  One executable. Native Windows 11 right-click menu. Built-in quality verification and adaptive ML routing.
 </p>
 
 <p align="center">
@@ -23,13 +23,13 @@
 
 ## Overview
 
-ClickShift converts documents, spreadsheets, presentations, markup files, and images **100% locally** on Windows. Double-click the executable once to integrate directly into Windows File Explorer, then right-click any supported file to convert it to a modern target format without uploading files to external servers.
+ClickShift converts documents, spreadsheets, presentations, markup files, and images **100% locally** on Windows. Double-click the executable once to integrate directly into Windows File Explorer, then right-click any supported file or selection of files to convert without uploading anything to external servers.
 
 ### Core Capabilities
 
 - **Native Windows 11 and Classic Right-Click Menus:** Installs a packaged `IExplorerCommand` shell extension (`ClickShiftShell.dll`) providing a single expandable **Convert with ClickShift** submenu directly on the Windows 11 primary context menu, with automatic cascading-menu fallback on Windows 10.
-- **Built-In Quality Gate and Self-Healing:** Every converted file is inspected before delivery for structural integrity, page/slide parity, text retention, Arabic/RTL script integrity, table reconstruction, and visual defects. If a backend produces a flawed output, ClickShift automatically retries the next eligible backend and records the defect so future routing avoids it.
-- **Adaptive ML Backend Routing:** Uses a hybrid **Offline LightGBM + Online Residual Safe Two-Head Discounted Thompson Sampling (`GBDT + R-STTS`)** router (`src/clickshift/learning.py`) to choose the highest-quality, fastest backend for each file type on your hardware, with an automatic circuit breaker against hanging backends.
+- **Built-In Quality Gate and Self-Healing:** Every converted output is verified before delivery for container validity, page/slide parity, text retention, Arabic/RTL script integrity, table reconstruction, and visual sanity. If a backend produces a defective file, ClickShift automatically retries the next eligible backend and records the defect so future routing avoids it.
+- **Adaptive ML Backend Routing:** Uses a hybrid **Offline LightGBM + Online Residual Safe Two-Head Discounted Thompson Sampling (`GBDT + R-STTS`)** router (`src/clickshift/learning.py`) to choose the highest-quality, fastest backend for each file type on your hardware, protected by a consecutive-failure circuit breaker.
 - **Modern Output Formats Only:** Legacy formats (`.doc`, `.xls`, `.ppt`) convert strictly to modern OOXML (`.docx`, `.xlsx`, `.pptx`), UTF-8 text, and modern image codecs (`WebP`, `AVIF`, `JPEG XL`, `PNG`, `JPG`, `ICO`).
 - **Built-In OCR and Arabic/RTL Support:** Automatically detects scanned raster PDFs and outlined-vector PDFs (such as `Microsoft: Print To PDF`) and routes them through Windows native OCR (`Windows.Media.Ocr`), while using HarfBuzz/TrueType shaping and Office COM for clean Arabic and bilingual documents.
 - **Low Windows Startup Impact:** Registers a `64.5 KB` native startup stub (`ClickShiftStub.exe --startup`) rather than unpacking the full application at logon, with lazy daemon initialization so Task Manager reports **Low** startup impact.
@@ -37,28 +37,73 @@ ClickShift converts documents, spreadsheets, presentations, markup files, and im
 
 ---
 
-## Screenshots
+## How to Use ClickShift (Step-by-Step)
 
-| One-Click Windows Setup | Live Conversion Progress |
-| :---: | :---: |
-| ![ClickShift Setup Progress](docs/screenshots/setup-progress.png) | ![ClickShift Conversion Progress](docs/screenshots/conversion-progress.png) |
+All screenshots below are real captures taken directly from Windows 11 File Explorer, Windows Terminal, and ClickShift's native windows.
 
-### Command-Line Interface and ML Telemetry
+### Step 1 — Download and One-Click Setup
 
-![ClickShift CLI Status and Statistics](docs/screenshots/cli-overview.png)
+1. Download [`ClickShift.exe`](https://github.com/AceX0320/ClickShift/releases/latest/download/ClickShift.exe).
+2. Double-click `ClickShift.exe` once. Setup installs the File Explorer right-click menu, adds the lightweight `64.5 KB` startup launcher to **Task Manager > Startup apps**, creates `%USERPROFILE%\ClickShiftDrop`, and starts the system-tray daemon.
+
+![ClickShift Setup Progress](docs/screenshots/setup-progress.png)
 
 ---
 
-## Quick Start
+### Step 2 — Convert Any Document or Image from the Right-Click Menu
 
-1. **Download** [`ClickShift.exe`](https://github.com/AceX0320/ClickShift/releases/latest/download/ClickShift.exe) (permanent link to the latest release).
-2. **Double-click `ClickShift.exe` once.** Setup automatically:
-   - Installs the **Convert with ClickShift** right-click menu in File Explorer.
-   - Registers the lightweight startup launcher under **Task Manager > Startup apps**.
-   - Starts the background tray daemon, local warm IPC server, and `%USERPROFILE%\ClickShiftDrop` watch folder.
-3. **Right-click any document or image** and choose **Convert with ClickShift** to pick a target format (or select multiple images to combine them in selection order into a single `PDF`, `DOCX`, or `PPTX`).
+1. Right-click any supported file in Windows File Explorer and hover over **Convert with ClickShift**.
+2. Choose **Auto - Convert to ... (latest format)**, pick any specific target format directly from the submenu, or select **Choose format...** to open the target picker at your cursor.
 
-> **Note:** Conversions run silently when successful — the converted file appears next to the original. Diagnostic logs are disabled by default; enable opt-in reports inside `%USERPROFILE%\.clickshift\debug\` via `ClickShift.exe config debug=onerror` or `debug=always`.
+![Windows 11 Right-Click Menu with Convert with ClickShift Expanded](docs/screenshots/explorer-right-click-menu.png)
+
+3. ClickShift displays a compact progress window while converting and running the built-in quality check, then saves the converted file directly beside the original (silent on success, with zero debug files left in your folder).
+
+| Live Conversion Progress | Result Saved Next to Original |
+| :---: | :---: |
+| ![ClickShift Live Conversion Progress](docs/screenshots/conversion-progress.png) | ![Converted DOCX Created Next to Original PDF](docs/screenshots/explorer-single-result.png) |
+
+---
+
+### Use Case 1 — Select Multiple Images and Combine Into One Ordered PDF, DOCX, or PPTX
+
+ClickShift lets you merge multiple images (mixing `.png`, `.jpg`, `.webp`, `.bmp`, `.tiff`, etc.) into a single multi-page document while **preserving the exact order in which you selected them**:
+
+1. Select all images in File Explorer in the order you want them to appear (using `Ctrl+Click`, `Shift+Click`, or drag-select).
+2. Right-click the selection and choose **Convert with ClickShift > Convert to PDF** (or **Convert to DOCX** / **Convert to PPTX**).
+3. ClickShift combines every image into one file named after the first selected image (for example, `01_Cover.pdf`), runs the quality gate to confirm every selected image is present as a page/slide, and saves it in the same folder.
+
+| Selected Images and Combined Output in File Explorer | Live Combine Progress Window |
+| :---: | :---: |
+| ![Multiple Images Selected and Combined into 01_Cover.pdf](docs/screenshots/explorer-combine-images.png) | ![ClickShift Combining 4 Images](docs/screenshots/combine-progress.png) |
+
+Opening the resulting `01_Cover.pdf` confirms all four images appear as pages 1 through 4 in the exact selection order:
+
+![Combined 4-Page PDF Viewed in Microsoft Edge](docs/screenshots/combined-pdf-result.png)
+
+---
+
+### Use Case 2 — Convert PDF, Word, or PowerPoint to Images (Auto-Organized Named Folder)
+
+When converting any multi-page document (`PDF`, `DOCX`, `PPTX`, `XLSX`, `EPUB`) to an image format (`PNG`, `JPG`, `WEBP`, `TIFF`, `BMP`, `AVIF`, `JXL`), ClickShift keeps your working directory clean instead of scattering loose image files:
+
+1. Right-click the document (for example, `Project_Proposal.docx` or `Lecture_Slides.pdf`) and choose **Convert with ClickShift > Convert to PNG** (or `JPG` / `WEBP`).
+2. ClickShift automatically creates a **new folder with the original document's name** (`Project_Proposal\`) right beside the source file.
+3. Inside that folder, every page or slide is rendered at **200 DPI** and zero-padded in sequential order (`page_001.png`, `page_002.png`, `page_003.png`, `page_004.png`, ...).
+
+| New Folder Created Beside Original Document | Rendered Pages Inside the Named Folder |
+| :---: | :---: |
+| ![Project_Proposal Folder Created Next to Project_Proposal.docx](docs/screenshots/explorer-doc-to-images-parent.png) | ![page_001.png through page_004.png Inside Project_Proposal Folder](docs/screenshots/explorer-doc-to-images-folder.png) |
+
+---
+
+### Use Case 3 — Batch Convert Mixed Documents, Drop Folder, and CLI
+
+- **Parallel batch conversion:** Select multiple documents (e.g., `.doc`, `.docx`, `.pptx`, `.xlsx`) in File Explorer and choose **Convert with ClickShift > Convert to PDF** to convert all of them in parallel.
+- **Automatic Watch Folder:** Drop any supported file into `%USERPROFILE%\ClickShiftDrop` and ClickShift converts it automatically once the file finishes copying/downloading. Pause, resume, or open the folder anytime from the system-tray icon.
+- **Command-Line Automation:** Run conversions, multi-image combines, and ML telemetry directly from PowerShell or scripts using the same `ClickShift.exe` binary.
+
+![ClickShift Running Live in Windows Terminal](docs/screenshots/cli-overview.png)
 
 ---
 
@@ -72,9 +117,9 @@ ClickShift maintains curated fallback chains per format pair and automatically a
 | `PDF` -> `DOCX` | **Microsoft Word COM** (best for Arabic/RTL & complex layouts) / **pdf2docx** (fast LTR layout reconstruction) | `PyMuPDF` + `python-docx` (with 200 DPI scanned-page fallback) -> LibreOffice Writer (`MS Word 2007 XML`) -> `pypdf` |
 | `PDF` / `DOCX` -> `PPTX` | `PyMuPDF` + `python-pptx` / `python-docx` + `python-pptx` | LibreOffice Impress (`impress_pdf_import`) |
 | `PPTX` -> `DOCX` | `python-pptx` + `python-docx` (titles, bullets, tables, images, speaker notes) | LibreOffice headless |
-| Paged documents (`PDF`, `DOCX`, `PPTX`, `XLSX`, `EPUB`) -> Images (`PNG`, `JPG`, `WEBP`, etc.) | `PyMuPDF` + `Pillow` (renders every page/slide at 200 DPI into `<document_name>/page_001.<ext>`) | — |
+| Paged documents (`PDF`, `DOCX`, `PPTX`, `XLSX`, `EPUB`) -> Images (`PNG`, `JPG`, `WEBP`, etc.) | `PyMuPDF` + `Pillow` (renders every page/slide at 200 DPI into `<Document_Name>\page_001.<ext>`) | — |
 | Legacy `.doc` / `.xls` / `.ppt` -> `.docx` / `.xlsx` / `.pptx` | Office COM (`FileFormat` 12 / 51 / 24, modern OOXML) | LibreOffice `MS * 2007 XML` filters |
-| Images <-> Images / `PDF` / `DOCX` / `PPTX` | `Pillow` (EXIF orientation normalization, white-matte alpha compositing, multi-size `.ico`, lossless palette `WebP`, multi-image combine) | LibreOffice headless |
+| Images <-> Images / `PDF` / `DOCX` / `PPTX` | `Pillow` (EXIF orientation normalization, white-matte alpha compositing, multi-size `.ico`, lossless palette `WebP`, ordered multi-image combine) | LibreOffice headless |
 | `TXT` / `MD` / `CSV` / `HTML` -> `DOCX` / `PDF` / `XLSX` | `python-docx` / `PyMuPDF` / Excel COM (UTF-8 BOM staging + AutoFit landscape for `CSV` -> `PDF`) | LibreOffice headless |
 | `PDF` -> `TXT` / `MD` / `HTML` / `CSV` | `PyMuPDF` (with vector table reconstruction and `Windows.Media.Ocr` fallback on scanned or outlined-vector pages) | `pypdf` -> Office COM -> LibreOffice |
 | `EPUB` -> `DOCX` / `PDF` / `HTML` / `MD` / `TXT` | Standard-library ZIP spine extraction | — |
@@ -103,7 +148,7 @@ Before returning an output file to the user, ClickShift verifies:
 - **Content and script integrity:** Non-empty output, text-retention checks against digital sources, UTF-8 encoding checks, Arabic Presentation Forms / broken ligature detection, and NUL/control-character hygiene.
 - **Visual sanity:** Blank/all-black page detection, dark-box artifact checks, page/slide parity (accounting for hidden PowerPoint slides), and EXIF orientation checks.
 
-If a backend fails the gate, ClickShift immediately falls back to the next eligible backend and updates its defect-avoidance memory so the failing backend is not repeatedly selected for similar files.
+If a backend fails the gate, ClickShift immediately retries the next eligible backend and updates its defect-avoidance memory so the failing backend is not repeatedly selected for similar files.
 
 ### Adaptive ML Router (`src/clickshift/learning.py`)
 
@@ -160,11 +205,13 @@ ClickShift.exe convert report.pdf                         REM Convert to default
 ClickShift.exe convert report.pdf -t md                   REM Convert to a specific target format
 ClickShift.exe convert report.pdf --choose                REM Open native target picker popup at cursor
 ClickShift.exe convert img1.png img2.jpg -t pdf           REM Combine images in order into one PDF
+ClickShift.exe convert proposal.docx -t png               REM Render all pages into proposal\page_001.png...
 ClickShift.exe convert a.doc b.xls c.ppt -t pdf           REM Parallel batch conversion
 ClickShift.exe status                                     REM Show detected backends and registration state
 ClickShift.exe stats                                      REM Show learned per-backend speed and reliability
 ClickShift.exe update --check                             REM Check GitHub Releases for a newer version
 ClickShift.exe config auto_target=docx ml=on              REM Update persistent configuration
+ClickShift.exe config debug=onerror                       REM Opt-in diagnostic reports in ~/.clickshift/debug/
 ClickShift.exe config watch_folder=D:\ConvertDrop         REM Change automatic drop folder
 ClickShift.exe uninstall                                  REM Remove startup entry and Explorer menus
 ```
@@ -228,7 +275,7 @@ src/shell_ext/          Windows 11 IExplorerCommand DLL (ClickShiftShell.cpp), 6
 cloud_worker/           Cloudflare Workers + SQLite Durable Object backend and unit tests
 scripts/                Build, install, signing, evaluation harness, ML training, and release gate scripts
 tests/                  Cross-platform unit and regression test suite
-docs/                   Architecture brief, publishing guide, and UI screenshots
+docs/                   Architecture brief, publishing guide, and real Windows 11 screenshots
 .github/workflows/      CI build/test and tagged release pipelines
 ```
 
