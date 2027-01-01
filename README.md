@@ -1,214 +1,241 @@
-# ClickShift ⚡ — ultra-fast local document converter for Windows
+<p align="center">
+  <img src="assets/clickshift.png" alt="ClickShift Logo" width="76" height="76">
+</p>
 
-**One EXE. Right-click any document → converted. Learns to get faster.**
+<h1 align="center">ClickShift</h1>
 
-> **📥 Direct EXE Download (Latest):** [**Download `ClickShift.exe`**](https://github.com/AceX0320/ClickShift/releases/latest/download/ClickShift.exe) · [**Latest Release Page**](https://github.com/AceX0320/ClickShift/releases/latest)
-> *(Or grab the latest CI artifact from [GitHub Actions](https://github.com/AceX0320/ClickShift/actions/workflows/build.yml) / browse [Releases](https://github.com/AceX0320/ClickShift/releases))*
+<p align="center">
+  <strong>Fast, local, self-healing document and image converter for Windows.</strong><br>
+  One executable. Native right-click menu. Built-in quality verification and adaptive ML routing.
+</p>
 
-ClickShift is a 100 % local, offline document conversion tool:
-
-* **Both Windows 11 & Classic right-click menus** in Explorer — *"Convert with ClickShift"* cascading submenu + *"Open with"* quick target picker (`--choose`) exposing **all compatible conversion targets** on every document/image type.
-* **Always running & Start Menu ready** — after the first double-click it registers itself in **Task Manager → Startup apps** (`Run` + `StartupApproved\Run`), provides a Start Menu launcher, and lives in the system tray via a Win32 singleton daemon + authenticated loopback IPC (`127.0.0.1`) for minimal cold-start overhead.
-* **Latest-generation output only** — `.doc` never produces legacy Word 97; you get `.docx` (OOXML 2007+), `.xlsx`, `.pptx`, modern image codecs (WebP/AVIF/JPEG XL), UTF-8 text…
-* **Adaptive ML routing** *(the "trick")* — a lightweight contextual bandit (LinUCB) learns from every conversion which backend is fastest/most reliable **on your machine for files like yours**, and re-orders the fallback chain accordingly. Speed improves with use; correctness can never degrade (fallbacks are always kept). If you don't want it: `clickshift config ml=off` or `CLICKSHIFT_DISABLE_ML=1`.
+<p align="center">
+  <a href="https://github.com/AceX0320/ClickShift/releases/latest/download/ClickShift.exe"><strong>Download Latest ClickShift.exe</strong></a>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/AceX0320/ClickShift/releases/latest">Latest Release</a>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/AceX0320/ClickShift/releases">All Releases</a>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/AceX0320/ClickShift/actions/workflows/build.yml">CI Builds</a>
+</p>
 
 ---
 
-## How it works (speed & perfection)
+## Overview
 
-| Conversion | Fastest backend (auto-picked) | Fallbacks |
-|---|---|---|
-| DOCX/XLSX/PPTX/DOC/XLS/PPT/ODT/RTF → PDF | **Microsoft Office COM** (`SaveAs2` FileFormat 17 / 32 / `ExportAsFixedFormat`) | LibreOffice headless → pure-Python **python-docx / python-pptx + PyMuPDF** (`docx`/`pptx`) |
-| PDF → DOCX | **pdf2docx** (layout/table/image preserving) | **Microsoft Office Word COM** (PDF reflow) → **PyMuPDF (`fitz`) + python-docx** (with 200 DPI scanned-page rendering) → **LibreOffice Writer** (`--infilter=writer_pdf_import`, `MS Word 2007 XML`) → **pypdf + python-docx** |
-| PDF / DOCX → PPTX | **PyMuPDF + python-pptx** (editable textboxes, images, 200 DPI scanned fallback) / **python-docx + python-pptx** (headings, bullets, tables, images) | LibreOffice Impress (`--infilter=impress_pdf_import` for PDF) |
-| PPTX → DOCX | **python-pptx + python-docx** (titles, bullets, tables, images, speaker notes) | LibreOffice |
-| Any paged document (`PDF`/`DOCX`/`PPTX`/`XLSX`/`EPUB`…) → Images (`PNG`/`JPG`/`WEBP`/…) | **PyMuPDF (`fitz`) + Pillow** (renders **every page/slide** at 200 DPI into a `<document_name>/` folder as `page_001.<ext>`…) | — |
-| Legacy .doc/.xls/.ppt → modern | Office COM FileFormat **12 / 51 / 24** (= OOXML 2007+) | LibreOffice `MS * 2007 XML` filters |
-| Images ↔ images / PDF / DOCX / PPTX | **Pillow** + **python-docx / python-pptx** (selecting multiple images combines them in selection order into one PDF/DOCX/PPTX) | LibreOffice |
-| TXT/MD/CSV/HTML → DOCX | **python-docx** (real headings/lists/bold/code styles) | Office COM → LibreOffice |
-| DOCX → TXT/MD/HTML | **python-docx** direct read | LibreOffice |
-| EPUB → TXT/DOCX/HTML/MD | stdlib zip + spine-order extraction | — |
-| PDF → TXT/MD/HTML/CSV | **PyMuPDF (`fitz`) / pypdf** (fast text extraction) | Office COM → LibreOffice |
+ClickShift converts documents, spreadsheets, presentations, markup files, and images **100% locally** on Windows. Double-click the executable once to integrate directly into Windows File Explorer, then right-click any supported file to convert it to a modern target format without uploading files to external servers.
 
-Notes on *perfection*:
-* LibreOffice filters used are explicitly the **2007 XML** generation ones (plus `writer_pdf_import` when reading PDFs) — never `MS Word 97`.
-* Text outputs are written as UTF-8 (with BOM where Windows consumers expect it).
-* Every pair has an ordered fallback chain; if all fail you get a clear error popup (and opt-in central diagnostics inside `~/.clickshift/debug/` if enabled).
-* Persistent worker pool + warm local IPC daemon means no cold-start per conversion and persistent COM/bandit caches.
+### Core Capabilities
 
-## The ML part (`src/clickshift/learning.py`)
+- **Native Windows 11 and Classic Right-Click Menus:** Installs a packaged `IExplorerCommand` shell extension (`ClickShiftShell.dll`) providing a single expandable **Convert with ClickShift** submenu directly on the Windows 11 primary context menu, with automatic cascading-menu fallback on Windows 10.
+- **Built-In Quality Gate and Self-Healing:** Every converted file is inspected before delivery for structural integrity, page/slide parity, text retention, Arabic/RTL script integrity, table reconstruction, and visual defects. If a backend produces a flawed output, ClickShift automatically retries the next eligible backend and records the defect so future routing avoids it.
+- **Adaptive ML Backend Routing:** Uses a hybrid **Offline LightGBM + Online Residual Safe Two-Head Discounted Thompson Sampling (`GBDT + R-STTS`)** router (`src/clickshift/learning.py`) to choose the highest-quality, fastest backend for each file type on your hardware, with an automatic circuit breaker against hanging backends.
+- **Modern Output Formats Only:** Legacy formats (`.doc`, `.xls`, `.ppt`) convert strictly to modern OOXML (`.docx`, `.xlsx`, `.pptx`), UTF-8 text, and modern image codecs (`WebP`, `AVIF`, `JPEG XL`, `PNG`, `JPG`, `ICO`).
+- **Built-In OCR and Arabic/RTL Support:** Automatically detects scanned raster PDFs and outlined-vector PDFs (such as `Microsoft: Print To PDF`) and routes them through Windows native OCR (`Windows.Media.Ocr`), while using HarfBuzz/TrueType shaping and Office COM for clean Arabic and bilingual documents.
+- **Low Windows Startup Impact:** Registers a `64.5 KB` native startup stub (`ClickShiftStub.exe --startup`) rather than unpacking the full application at logon, with lazy daemon initialization so Task Manager reports **Low** startup impact.
+- **Silent Signed Auto-Updates:** Checks GitHub Releases every 12 hours in the background, applies blockmap delta updates when available, verifies SHA-256 checksums and ECDSA P-256 signatures, and restarts cleanly.
 
-For each `(source→target, backend)` arm the engine records latency + success + output quality sanity.
-A LinUCB linear bandit over a dense **10-dimensional content-aware feature vector** (`[bias, norm_log_bytes, is_large, depth, sin_h, cos_h, structure_density, media_ratio, complexity_proxy, interaction]`, extracted via fast 32 KB header probing) picks the next attempt order using $O(d^2)$ Sherman–Morrison rank-1 inverse updates (`A_inv`) and exponential discounting ($\gamma = 0.995$) for non-stationary adaptation. State persists in `%USERPROFILE%\.clickshift\bandit.json` (debounced in daemon mode); every run is logged to `history.jsonl` and visible via:
+---
 
-```bat
-ClickShift.exe stats
+## Screenshots
+
+| One-Click Windows Setup | Live Conversion Progress |
+| :---: | :---: |
+| ![ClickShift Setup Progress](docs/screenshots/setup-progress.png) | ![ClickShift Conversion Progress](docs/screenshots/conversion-progress.png) |
+
+### Command-Line Interface and ML Telemetry
+
+![ClickShift CLI Status and Statistics](docs/screenshots/cli-overview.png)
+
+---
+
+## Quick Start
+
+1. **Download** [`ClickShift.exe`](https://github.com/AceX0320/ClickShift/releases/latest/download/ClickShift.exe) (permanent link to the latest release).
+2. **Double-click `ClickShift.exe` once.** Setup automatically:
+   - Installs the **Convert with ClickShift** right-click menu in File Explorer.
+   - Registers the lightweight startup launcher under **Task Manager > Startup apps**.
+   - Starts the background tray daemon, local warm IPC server, and `%USERPROFILE%\ClickShiftDrop` watch folder.
+3. **Right-click any document or image** and choose **Convert with ClickShift** to pick a target format (or select multiple images to combine them in selection order into a single `PDF`, `DOCX`, or `PPTX`).
+
+> **Note:** Conversions run silently when successful — the converted file appears next to the original. Diagnostic logs are disabled by default; enable opt-in reports inside `%USERPROFILE%\.clickshift\debug\` via `ClickShift.exe config debug=onerror` or `debug=always`.
+
+---
+
+## Supported Conversions and Backends
+
+ClickShift maintains curated fallback chains per format pair and automatically adapts ordering per machine:
+
+| Conversion Route | Primary Backends | Automatic Fallbacks |
+| :--- | :--- | :--- |
+| `DOCX` / `XLSX` / `PPTX` / `DOC` / `XLS` / `PPT` / `ODT` / `RTF` -> `PDF` | **Microsoft Office COM** (native Word/Excel/PowerPoint export with macro execution disabled) | LibreOffice headless -> pure-Python (`python-docx` / `python-pptx` + `PyMuPDF` with HarfBuzz/TrueType shaping) |
+| `PDF` -> `DOCX` | **Microsoft Word COM** (best for Arabic/RTL & complex layouts) / **pdf2docx** (fast LTR layout reconstruction) | `PyMuPDF` + `python-docx` (with 200 DPI scanned-page fallback) -> LibreOffice Writer (`MS Word 2007 XML`) -> `pypdf` |
+| `PDF` / `DOCX` -> `PPTX` | `PyMuPDF` + `python-pptx` / `python-docx` + `python-pptx` | LibreOffice Impress (`impress_pdf_import`) |
+| `PPTX` -> `DOCX` | `python-pptx` + `python-docx` (titles, bullets, tables, images, speaker notes) | LibreOffice headless |
+| Paged documents (`PDF`, `DOCX`, `PPTX`, `XLSX`, `EPUB`) -> Images (`PNG`, `JPG`, `WEBP`, etc.) | `PyMuPDF` + `Pillow` (renders every page/slide at 200 DPI into `<document_name>/page_001.<ext>`) | — |
+| Legacy `.doc` / `.xls` / `.ppt` -> `.docx` / `.xlsx` / `.pptx` | Office COM (`FileFormat` 12 / 51 / 24, modern OOXML) | LibreOffice `MS * 2007 XML` filters |
+| Images <-> Images / `PDF` / `DOCX` / `PPTX` | `Pillow` (EXIF orientation normalization, white-matte alpha compositing, multi-size `.ico`, lossless palette `WebP`, multi-image combine) | LibreOffice headless |
+| `TXT` / `MD` / `CSV` / `HTML` -> `DOCX` / `PDF` / `XLSX` | `python-docx` / `PyMuPDF` / Excel COM (UTF-8 BOM staging + AutoFit landscape for `CSV` -> `PDF`) | LibreOffice headless |
+| `PDF` -> `TXT` / `MD` / `HTML` / `CSV` | `PyMuPDF` (with vector table reconstruction and `Windows.Media.Ocr` fallback on scanned or outlined-vector pages) | `pypdf` -> Office COM -> LibreOffice |
+| `EPUB` -> `DOCX` / `PDF` / `HTML` / `MD` / `TXT` | Standard-library ZIP spine extraction | — |
+
+---
+
+## Architecture: Quality Gate, Self-Healing, and ML Routing
+
+```mermaid
+flowchart LR
+    A["Input File"] --> B["Pre-Flight Triage\n(File Size, Pages, Vector/Scan, Arabic/RTL)"]
+    B --> C["GBDT + R-STTS Router\n(Offline LightGBM Priors + Online Safe TS)"]
+    C --> D["Execute Selected Backend\n(Office COM / PyMuPDF / pdf2docx / Pillow / OCR)"]
+    D --> E{"Strict Quality Gate\n(Structure, Text/RTL, Tables, Visuals)"}
+    E -- "Approved" --> F["Deliver Output & Update\nOnline Residual Model"]
+    E -- "Defect Detected" --> G["Log Defect & Demote Arm\n(Circuit Breaker / Defect Memory)"]
+    G --> H{"More Eligible\nBackends?"}
+    H -- "Yes" --> D
+    H -- "No" --> I["Return Best Valid Candidate\nor Actionable Error"]
 ```
 
-Cold start falls back to static weights; exploration bonus guarantees the model keeps testing alternatives, but a failing arm is demoted instantly and the engine transparently retries the next backend — so results stay correct even mid-learning.
+### Strict Built-In Quality Gate (`src/clickshift/quality_gate.py`)
 
-## Shared learnings (community ML cloud sync)
+Before returning an output file to the user, ClickShift verifies:
+- **Container and format validity:** Valid PDF cross-reference/page count, valid OOXML ZIP/XML parts with resolved image relationships (`rId`), valid image decoding and dimensions.
+- **Content and script integrity:** Non-empty output, text-retention checks against digital sources, UTF-8 encoding checks, Arabic Presentation Forms / broken ligature detection, and NUL/control-character hygiene.
+- **Visual sanity:** Blank/all-black page detection, dark-box artifact checks, page/slide parity (accounting for hidden PowerPoint slides), and EXIF orientation checks.
 
-ClickShift **pools everyone's aggregate ML learnings** automatically so a brand-new
-install starts warm with already-learned backend rankings instead of exploring cold.
-This is **privacy-safe**: only aggregate numbers are exchanged (learned weight matrices
-+ median latencies per format pair). *Never* file names, paths, or document contents.
-The conversion itself always runs 100% locally.
+If a backend fails the gate, ClickShift immediately falls back to the next eligible backend and updates its defect-avoidance memory so the failing backend is not repeatedly selected for similar files.
 
-By default, ClickShift connects automatically to the shared community Cloudflare endpoint
-(`https://clickshift-cloud.clickshift.workers.dev`) with zero tokens or configuration
-required. Every conversion (debounced to <=1 upload/minute) contributes your anonymous
-aggregate stats, and the background daemon pulls updated community rankings back into
-your local bandit. Check state anytime with `ClickShift.exe stats`, or turn it off
-anytime with `ClickShift.exe config cloud_sync=off`.
+### Adaptive ML Router (`src/clickshift/learning.py`)
 
-### Self-hosting (optional)
+ClickShift replaces static hardcoded rules with a two-layer contextual router:
+1. **Offline Base Layer (`src/clickshift/data/gbdt_priors.json`):** Shallow LightGBM regressors trained offline across real document and image benchmarks, exported to a `56.6 KB` flat-JSON tree format evaluated in pure Python with zero ML runtime dependencies (`0 MB` extra binary bloat).
+2. **Online Residual Safe Two-Head Discounted Thompson Sampling (`R-STTS`):** Adapts continuously to your machine's installed Office version, fonts, and CPU speed using separate quality and winsorized log-latency heads, an epsilon-constraint quality floor (`LCB_q >= 0.80`), Huber outlier weighting, exponential discounting (`gamma = 0.985`), and a consecutive-failure circuit breaker (`F = 2`, `cooldown = 3`).
 
-1. **Cloudflare Worker + Durable Object (multi-user):** deploy [`cloud_worker/`](cloud_worker/README.md)
-   to your own Cloudflare account (`npx wrangler deploy`) and point ClickShift at it:
-   ```bat
-   ClickShift.exe config cloud_url=https://<your-worker>.workers.dev cloud_sync=on
-   ```
-2. **GitHub Gist (single-owner/personal sync):** create a secret gist with `merged.json`,
-   optionally schedule `.github/workflows/cloud-merge-cron.yml`, and run:
-   ```bat
-   ClickShift.exe config cloud_gist=<the-gist-id>
-   setx CLICKSHIFT_CLOUD_TOKEN <your-pat-with-gist-scope>
-   ClickShift.exe config cloud_sync=on
-   ```
+Local state is stored in `%USERPROFILE%\.clickshift\bandit.json` and `history.jsonl`. ML routing can be toggled at any time:
 
-Merge rules (`src/clickshift/cloud.py::merge_states`): sample counts sum, both
-covariance matrices `A` and reward vectors `b` average across contributors
-(preserving the $\theta = A^{-1} b$ scale and keeping the ridge prior
-well-conditioned), latency medians take the minimum, and a Lamport clock guards
-ordering — so concurrent users can never corrupt the pool.
-
-### Security model (defence in depth)
-
-* **Where it lives:** only two endpoints are ever contacted —
-  `https://api.github.com` (gist mode) or *your own* `https://…` URL. Plaintext
-  `http://`, `file://`, `ftp://` and malformed URLs are hard-refused by an
-  allow-list (`_check_url`); TLS certificate verification is always on and
-  cannot be disabled from config.
-* **Least-privilege credentials:** the token is a fine-grained GitHub PAT with
-  the `gist` scope *only* — it cannot touch repos, code, packages, issues or
-  any account data. It is stored locally (`~/.clickshift/cloud_token`, created via
-  `os.open(..., 0o600)`; on Windows use `setx` so it stays in your user
-  profile) and is sent exclusively to `api.github.com`. Use **your own** token;
-  nothing of yours is ever accessible through someone else's.
-* **Nothing identifying leaves the machine:** payload = weight matrices +
-  per-pair median latencies + counters. No file names, paths, document content,
-  usernames or hardware IDs (client id is a random UUID). Verified by test.
-* **Hostile-server protection (model poisoning):** downloaded state is treated
-  as untrusted input — 2 MiB response cap, ≤512 arms, ≤1M samples/arm, every
-  matrix validated (shape/finiteness/symmetry/positive-semi-definite), rewards
-  clamped proportionally to sample count (`[-2.25 * n, 2.25 * n]`), latencies
-  bounded to sane ranges, sha256 of accepted state recorded for tamper
-  visibility. Garbage arms are dropped one by one.
-* **ML can never break correctness:** even a perfectly poisoned pooled model
-  can only reorder *which backend tries first*; the curated fallback chains
-  still run, so conversions stay correct offline, online, or under attack.
-* **Fail-open locally:** any sync error is logged and ignored; the local bandit
-  keeps learning normally. Turning it off is one command:
-  `ClickShift.exe config cloud_sync=off`.
+```bat
+ClickShift.exe config ml=off
+```
 
 ---
 
-## Download the EXE (no clone, no build)
+## Privacy-Safe Community Cloud Sync
 
-Permanent links that **always point to the newest version** without changing with each release:
+ClickShift optionally pools anonymous aggregate routing metrics via a Cloudflare Worker (`https://clickshift-cloud.clickshift.workers.dev`) so fresh installations start with accurate backend rankings instead of cold-exploring.
 
-* **Direct EXE Download (Always Latest):** [https://github.com/AceX0320/ClickShift/releases/latest/download/ClickShift.exe](https://github.com/AceX0320/ClickShift/releases/latest/download/ClickShift.exe)
-* **Latest Release Page (Versioned EXE, Checksums & Notes):** [https://github.com/AceX0320/ClickShift/releases/latest](https://github.com/AceX0320/ClickShift/releases/latest)
-* **All Releases:** [https://github.com/AceX0320/ClickShift/releases](https://github.com/AceX0320/ClickShift/releases)
-* **CI Build Artifacts (`ClickShift-windows-exe`):** [https://github.com/AceX0320/ClickShift/actions/workflows/build.yml](https://github.com/AceX0320/ClickShift/actions/workflows/build.yml)
-* Every release attaches both the versioned `ClickShift-v<version>.exe` and an unversioned `ClickShift.exe` alias so `/releases/latest/download/ClickShift.exe` always downloads the latest build. ClickShift also checks for new GitHub releases automatically every **12 hours** in the background, updates silently, and leaves a Windows notification showing the old → new version when it restarts.
+- **Zero document data leaves your PC:** Only aggregate covariance matrices, reward vectors, sample counts, and per-pair median latencies are exchanged. File names, paths, document contents, and user identifiers are never transmitted.
+- **Resilient connectivity:** Includes automatic DNS-over-HTTPS (`8.8.8.8` / `9.9.9.9`) and multi-IP TLS-SNI fallback (`src/clickshift/cloud.py`) to route around ISP-level shared-anycast blocks without interrupting local conversions.
+- **Defense in depth:** Enforces HTTPS-only allow-listed URLs, strict response size/arm/matrix validation, Byzantine client weight caps, and fail-open local behavior. Even if cloud sync is offline or disabled, local conversions and fallback chains continue unaffected.
 
-Publishing public releases happens on version tags (`v*`) via `.github/workflows/release.yml`, while `.github/workflows/build.yml` runs tests and builds downloadable CI test artifacts (`ClickShift-windows-exe`) on every push/PR:
+To disable cloud sync completely:
 
-1. Tag and push a version → CI runs the full test suite, compiles the shell extension and `ClickShift-v<version>.exe` (plus `ClickShift.exe`), generates `SHA256SUMS.txt` (plus optional ECDSA `.sig`), and publishes assets to the GitHub Release after `release` environment approval:
-   ```bat
-   git tag v<version>
-   git push origin v<version>
-   ```
-2. Share `/releases/latest/download/ClickShift.exe` or `/releases/latest`. Anyone who downloads and double-clicks the
-   EXE gets the self-install (both Windows right-click menus + Start Menu launcher + Task Manager Startup entry).
+```bat
+ClickShift.exe config cloud_sync=off
+```
 
-**"Each EXE downloaded with the latest improvements":** ML learnings are
-deliberately *not* baked into the binary (that would force a re-download every
-time anyone converts a file). They live in the shared cloud pool (section
-"Shared learnings"): every user pulls the pooled state on launch, so a
-brand-new install of any release starts warm — improvements arrive
-continuously, far faster than any rebuild could ship them. The EXE itself only
-needs re-releasing when code changes.
+To point ClickShift at your own self-hosted Cloudflare Worker (see [`cloud_worker/README.md`](cloud_worker/README.md)):
 
-## Build the EXE yourself
+```bat
+ClickShift.exe config cloud_url=https://<your-worker>.workers.dev cloud_sync=on
+```
 
-> A Windows `.exe` must be produced on Windows (PyInstaller cannot cross-compile). Two options, both ~3 minutes:
+---
 
-### Option A — one command on your PC
+## Low-Impact Startup and Background Services
+
+When registered in Windows Startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`):
+1. Windows launches `%LOCALAPPDATA%\ClickShift\ClickShiftStub.exe --startup` (`64.5 KB`, pure Win32, OS-built-in DLLs only).
+2. The stub exits in ~`15 ms` after spawning an `IDLE_PRIORITY_CLASS` delay helper that waits `25 s` at `0%` CPU / `0` I/O for Windows logon to settle.
+3. Once logon completes, ClickShift launches `ClickShift.exe run --startup` at `BELOW_NORMAL_PRIORITY_CLASS` in lazy mode: no conversion engine, `numpy`, `cv2`, `PyMuPDF`, or network requests load until your first conversion, and background update checks are deferred.
+4. Any right-click conversion before or after daemon startup works immediately (via warm loopback IPC when the daemon is active, or direct execution otherwise).
+
+---
+
+## Command-Line Interface
+
+The same `ClickShift.exe` binary supports full CLI automation and batch processing:
+
+```bat
+ClickShift.exe convert report.pdf                         REM Convert to default modern target (docx)
+ClickShift.exe convert report.pdf -t md                   REM Convert to a specific target format
+ClickShift.exe convert report.pdf --choose                REM Open native target picker popup at cursor
+ClickShift.exe convert img1.png img2.jpg -t pdf           REM Combine images in order into one PDF
+ClickShift.exe convert a.doc b.xls c.ppt -t pdf           REM Parallel batch conversion
+ClickShift.exe status                                     REM Show detected backends and registration state
+ClickShift.exe stats                                      REM Show learned per-backend speed and reliability
+ClickShift.exe update --check                             REM Check GitHub Releases for a newer version
+ClickShift.exe config auto_target=docx ml=on              REM Update persistent configuration
+ClickShift.exe config watch_folder=D:\ConvertDrop         REM Change automatic drop folder
+ClickShift.exe uninstall                                  REM Remove startup entry and Explorer menus
+```
+
+---
+
+## Building from Source
+
+Windows executables must be built on Windows (`PyInstaller` does not cross-compile).
+
+### Option 1 — Automated Local Setup
+
 ```powershell
 git clone https://github.com/AceX0320/ClickShift.git
 cd ClickShift
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
-The script creates a venv, installs deps, runs `build.py`, copies `dist\ClickShift-v<version>.exe` to `%LOCALAPPDATA%\ClickShift`, performs the install (startup + right-click menus) and launches the tray daemon.
 
-### Option B — free GitHub CI
-Push to GitHub; `.github/workflows/build.yml` runs tests on Linux and builds `ClickShift-v<version>.exe` on `windows-latest`, uploading the **`ClickShift-windows-exe`** artifact for testing (`v*` tags trigger `.github/workflows/release.yml` to publish public GitHub Releases).
+### Option 2 — Manual Build
 
-Manual build if you prefer:
-```bat
-py -3.12 -m venv .venv && .venv\Scripts\activate
-pip install -r requirements.txt pyinstaller pywin32 pystray
-python build.py        REM -> dist\ClickShift-v<version>.exe
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-ci.txt
+powershell -ExecutionPolicy Bypass -File .\scripts\build_shell_ext.ps1
+python build.py
 ```
 
-## Use
+`build.py` bundles all required backends, includes `src/clickshift/data/gbdt_priors.json`, and strips unused binary bloat (such as OpenCV FFmpeg video codecs, MuPDF C++ headers/libs, unused ONNX layout weights, and test suites) to produce a compact `dist\ClickShift-v<version>.exe`.
 
-1. **Double-click `ClickShift.exe` once.** It self-installs:
-   * adds **"Convert with ClickShift"** cascading flyout menus (with all compatible target formats) + **"Open with → ClickShift — Convert (pick format…)"** across both the **Windows 11 primary right-click menu** and the **Classic right-click menu** for pdf/doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp/rtf/txt/md/csv/html/epub/png/jpg/webp/avif/jxl/… (`HKCU` shell verbs — no admin needed);
-   * writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ClickShift` → it now appears in **Task Manager → Startup apps** and starts with Windows automatically;
-   * stays running in the tray (watch folder + warm local IPC daemon + 12-hour silent background auto-updater).
-   * Explorer is notified automatically (`SHChangeNotify`); if needed, sign out/in once so the Windows 11 menu mode takes effect.
-2. **Right-click a document → Convert with ClickShift → pick any target format** (or select multiple images and convert to `PDF`, `DOCX`, or `PPTX` in selection order).
-3. **Clean output folders (opt-in diagnostic logs):** By default, ClickShift writes zero `*.clickshift-debug.txt` log files when converting. If needed for troubleshooting, run `ClickShift.exe config debug=onerror` or `debug=always` to save logs inside `%USERPROFILE%\.clickshift\debug\`.
-4. Bonus: drop files into **`%USERPROFILE%\ClickShiftDrop`** → auto-converted.
+### Option 3 — GitHub Actions CI
 
-CLI (same binary):
-```bat
-ClickShift.exe convert report.pdf                     REM -> report.docx (latest gen)
-ClickShift.exe convert report.pdf --choose            REM native cursor popup with all valid targets
-ClickShift.exe convert img1.png img2.jpg -t pdf       REM combine ordered images into one PDF
-ClickShift.exe convert a.doc b.xls -t pdf             REM batch, parallel
-ClickShift.exe status                                 REM detected backends / registration
-ClickShift.exe stats                                  REM learned per-backend performance
-ClickShift.exe config auto_target=docx ml=on auto_update=on update_interval_s=43200
-ClickShift.exe uninstall                              REM removes startup entry + menus
+- Pushes and pull requests run `.github/workflows/build.yml` (Linux pytest suite + Windows EXE artifact).
+- Version tags (`v*`) run `.github/workflows/release.yml`, producing `ClickShift-v<version>.exe`, `ClickShift.exe`, delta `.blockmap` files, `SHA256SUMS.txt`, and optional ECDSA `.sig` signatures.
+
+### Running Tests
+
+```powershell
+python -m pytest -q
+node cloud_worker/test_worker.mjs
 ```
 
-## Repository layout
+---
+
+## Repository Layout
+
+```text
+src/clickshift/
+  formats.py            Format tables, target generation rules, and ConversionResult
+  engine.py             Multi-backend conversion engine, Office COM worker isolation, OCR, and routing
+  quality_gate.py       Built-in post-conversion structural, text/RTL, table, and visual quality gate
+  learning.py           Hybrid Offline LightGBM (flat-JSON) + Online Residual Safe Discounted TS router
+  data/gbdt_priors.json Pre-trained zero-dependency LightGBM tree priors bundled into the EXE
+  cloud.py              Privacy-safe aggregate ML sync with DoH and multi-IP fallback
+  monitor.py            System-tray daemon, Win32 singleton mutex, loopback IPC, startup & menu installer
+  cli.py                CLI entry point and native cursor format picker
+  updater.py            Signed background/interactive GitHub updater, delta blockmaps, and progress UI
+  debuglog.py           Opt-in central per-conversion diagnostic reports
+src/shell_ext/          Windows 11 IExplorerCommand DLL (ClickShiftShell.cpp), 64 KB startup stub
+                        (ClickShiftStub.cpp + ClickShiftStub.rc), and MSIX manifests
+cloud_worker/           Cloudflare Workers + SQLite Durable Object backend and unit tests
+scripts/                Build, install, signing, evaluation harness, ML training, and release gate scripts
+tests/                  Cross-platform unit and regression test suite
+docs/                   Architecture brief, publishing guide, and UI screenshots
+.github/workflows/      CI build/test and tagged release pipelines
 ```
-src/clickshift/formats.py    lightweight format tables & ConversionResult (fast CLI/IPC imports)
-src/clickshift/engine.py     conversion engine + lazy backends, route cache & LibreOffice batching
-src/clickshift/learning.py   10-dim content-aware LinUCB bandit (Sherman-Morrison + discounting)
-src/clickshift/cloud.py      opt-in privacy-safe pooled learnings sync (GitHub Gist / HTTPS)
-src/clickshift/monitor.py    tray daemon, Win32 singleton, IPC, StartupApproved handling, watch folder
-src/clickshift/cli.py        command line / right-click entry point + native format picker popup
-src/clickshift/updater.py    GitHub silent background & interactive updater + ECDSA/SHA256 verification
-src/clickshift/debuglog.py   opt-in per-conversion diagnostic report writer
-src/shell_ext/               Win11 IExplorerCommand shell extension (ClickShiftShell.cpp) & Start launcher
-entry_point.py               frozen-EXE entry (double-click = install + run forever)
-build.py / clickshift.spec   PyInstaller single-file EXE build configuration
-scripts/install.ps1          one-shot Windows setup
-scripts/make_icon.py         generates assets/clickshift.ico
-tests/                       cross-platform tests (engine, ML, cloud sync, daemon, updater, debuglog)
-.github/workflows/           CI: build.yml (tests + EXE artifact) & release.yml (versioned + latest EXE)
-```
+
+---
 
 ## Requirements
-* Windows 10/11, Python 3.10+ only to *build* (not to run the EXE).
-* For best fidelity/speed install either **Microsoft Office** (COM backend) or **LibreOffice** (headless backend). `Pillow`, `python-docx`, `python-pptx`, `pdf2docx`, `PyMuPDF` (`fitz`), `pypdf`, `chardet`, and `numpy` are bundled inside the EXE so PDF/DOCX/PPTX, multi-page image export, text, and image conversions work out of the box even without Office installed.
-* Pure image/text/markup/PDF conversions work with nothing else installed.
 
-
+- **To run `ClickShift.exe`:** Windows 10 or Windows 11 (64-bit). No Python installation required.
+- **Optional office suites:** Installing **Microsoft Office** (recommended on Windows) or **LibreOffice** unlocks highest-fidelity Office-to-PDF and PDF-to-DOCX reflow. All core pure-Python engines (`PyMuPDF`, `pdf2docx`, `python-docx`, `python-pptx`, `Pillow`, `pypdf`, `chardet`, `numpy`) and Windows native OCR support work out of the box.
+- **To build from source:** Python 3.10+ and MinGW-w64 (`g++` / `windres`, optional for recompiling native C++ shell components).
