@@ -6,7 +6,7 @@ python-pptx>=1.0.2       # PPTX read/write (OOXML 2007+ presentations)
 pdf2docx>=0.5.8          # layout-preserving PDF -> DOCX
 PyMuPDF>=1.24.0          # high-speed PDF rendering/extraction (fitz)
 pypdf>=4.0               # fast PDF text extraction
-charset-normalizer>=3.3  # encoding detection fallback
+charset-normalizer>=3.5.3  # encoding detection fallback
 chardet>=5.2             # encoding detection
 
 # Windows-only extras
